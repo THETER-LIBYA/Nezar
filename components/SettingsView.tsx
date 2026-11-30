@@ -1,0 +1,433 @@
+'use client';
+
+import React, { useState } from 'react';
+import {
+  Bell,
+  Download,
+  KeyRound,
+  OctagonAlert,
+  Save,
+  ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
+} from 'lucide-react';
+import { usePWAInstall } from '@/hooks/usePWAInstall';
+import type { DashboardData, DashboardSettings } from './types';
+
+interface SettingsViewProps {
+  data: DashboardData;
+  onRefresh: () => Promise<void>;
+  onEmergencyStop: () => Promise<void>;
+}
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+export function SettingsView({ data, onRefresh, onEmergencyStop }: SettingsViewProps) {
+  const [apiKey, setApiKey] = useState('');
+  const [apiSecret, setApiSecret] = useState('');
+  const [verifying, setVerifying] = useState(false);
+  const [verifyMsg, setVerifyMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const [form, setForm] = useState<DashboardSettings>(data.settings);
+  const [saving, setSaving] = useState(false);
+  const [saveMsg, setSaveMsg] = useState<string | null>(null);
+
+  const [pushStatus, setPushStatus] = useState<string | null>(null);
+  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+  const [showIosHelp, setShowIosHelp] = useState(false);
+
+  const handleVerifyBinance = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setVerifying(true);
+    setVerifyMsg(null);
+    try {
+      const resp = await fetch('/api/binance/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey, apiSecret, saveEncrypted: true }),
+      });
+      const json = (await resp.json()) as {
+        ok: boolean;
+        error?: string;
+        savedToSupabase?: boolean;
+        saveError?: string;
+        verification?: {
+          totalWalletBalance: number;
+          canTrade: boolean;
+          ipRestricted?: boolean;
+          serverEgressIp?: string | null;
+        };
+      };
+      if (!json.ok) {
+        setVerifyMsg({ ok: false, text: json.error ?? 'فشل التحقق من مفاتيح Binance.' });
+      } else {
+        const ipNote = json.verification?.serverEgressIp
+          ? ` | IP الخادم: ${json.verification.serverEgressIp}`
+          : '';
+        setVerifyMsg({
+          ok: true,
+          text: `تم التحقق بنجاح! الرصيد: ${json.verification?.totalWalletBalance.toFixed(2)} USDT${ipNote}${
+            json.savedToSupabase
+              ? ' — تم حفظ المفاتيح مشفرة في Supabase.'
+              : json.saveError
+                ? ` (ملاحظة الحفظ: ${json.saveError})`
+                : ''
+          }`,
+        });
+        setApiKey('');
+        setApiSecret('');
+        await onRefresh();
+      }
+    } catch (err) {
+      setVerifyMsg({ ok: false, text: err instanceof Error ? err.message : 'خطأ في الاتصال' });
+    } finally {
+      setVerifying(false);
+    }
+  };
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setSaveMsg(null);
+    try {
+      const resp = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(form),
+      });
+      const json = (await resp.json()) as { ok: boolean; error?: string };
+      if (!json.ok) {
+        setSaveMsg(`تعذر الحفظ: ${json.error}`);
+      } else {
+        setSaveMsg('تم حفظ إعدادات المخاطر والاستراتيجية بنجاح.');
+        await onRefresh();
+      }
+    } catch (err) {
+      setSaveMsg(err instanceof Error ? err.message : 'خطأ في الحفظ');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleEnablePush = async () => {
+    setPushStatus(null);
+    try {
+      if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+        setPushStatus('المتصفح الحالي لا يدعم إشعارات Web Push.');
+        return;
+      }
+      const vapidPub = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY;
+      if (!vapidPub) {
+        setPushStatus('مفتاح NEXT_PUBLIC_VAPID_PUBLIC_KEY غير مهيأ في البيئة.');
+        return;
+      }
+      const perm = await Notification.requestPermission();
+      if (perm !== 'granted') {
+        setPushStatus('تم رفض إذن الإشعارات من المتصفح.');
+        return;
+      }
+      const reg = await navigator.serviceWorker.ready;
+      const keyBytes = urlBase64ToUint8Array(vapidPub);
+      const sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: keyBytes.buffer as ArrayBuffer,
+      });
+      const subJson = sub.toJSON();
+      const resp = await fetch('/api/push', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'SUBSCRIBE',
+          subscription: {
+            endpoint: subJson.endpoint,
+            keys: subJson.keys,
+          },
+        }),
+      });
+      const resJson = (await resp.json()) as { ok: boolean; error?: string };
+      setPushStatus(
+        resJson.ok ? 'تم تفعيل إشعارات Web Push الحقيقية بنجاح.' : `خطأ: ${resJson.error}`
+      );
+    } catch (err) {
+      setPushStatus(err instanceof Error ? err.message : 'تعذر تفعيل الإشعارات');
+    }
+  };
+
+  const handleTestPush = async () => {
+    const resp = await fetch('/api/push', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'TEST' }),
+    });
+    const json = (await resp.json()) as { ok: boolean; pushSentCount?: number; error?: string };
+    setPushStatus(
+      json.ok
+        ? `تم إرسال إشعار اختبار فعلي (${json.pushSentCount ?? 0} جهاز).`
+        : `تعذر الإرسال: ${json.error}`
+    );
+  };
+
+  return (
+    <div className="space-y-4 pb-6">
+      {/* Binance API Connection & Security Verification */}
+      <form onSubmit={handleVerifyBinance} className="glass-card rounded-2xl p-4 space-y-3">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <KeyRound className="w-5 h-5 text-amber-400" />
+            <div>
+              <h2 className="text-sm sm:text-base font-bold text-white">ربط حساب Binance USDⓈ-M Futures</h2>
+              <p className="text-[11px] text-slate-400">
+                تشفير AES-256-GCM · يرفض المفاتيح ذات صلاحية السحب تلقائياً
+              </p>
+            </div>
+          </div>
+          {data.maskedKey && (
+            <span dir="ltr" className="text-[11px] font-mono text-emerald-300">
+              {data.maskedKey}
+            </span>
+          )}
+        </div>
+
+        <div className="space-y-2">
+          <input
+            type="text"
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+            placeholder="Binance Futures API Key"
+            dir="ltr"
+            required
+            className="w-full rounded-xl bg-slate-950/80 border border-slate-800 px-3 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-400"
+          />
+          <input
+            type="password"
+            value={apiSecret}
+            onChange={(e) => setApiSecret(e.target.value)}
+            placeholder="Binance Futures API Secret"
+            dir="ltr"
+            required
+            className="w-full rounded-xl bg-slate-950/80 border border-slate-800 px-3 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-emerald-400"
+          />
+        </div>
+
+        {verifyMsg && (
+          <div
+            className={`rounded-xl p-2.5 text-xs border ${
+              verifyMsg.ok
+                ? 'bg-emerald-950/50 border-emerald-500/40 text-emerald-200'
+                : 'bg-rose-950/50 border-rose-500/40 text-rose-200'
+            }`}
+          >
+            {verifyMsg.text}
+          </div>
+        )}
+
+        <button
+          type="submit"
+          disabled={verifying}
+          className="w-full flex items-center justify-center gap-2 rounded-xl bg-emerald-500/20 border border-emerald-400/40 py-2.5 text-xs font-bold text-emerald-200 hover:bg-emerald-500/30 min-h-[44px]"
+        >
+          <ShieldCheck className="w-4 h-4" />
+          <span>{verifying ? 'جاري التحقق وتشفير المفاتيح...' : 'فحص الصلاحيات وحفظ الربط'}</span>
+        </button>
+      </form>
+
+      {/* Risk Engine & Strategy Controls */}
+      <form onSubmit={handleSaveSettings} className="glass-card-cyan rounded-2xl p-4 space-y-3">
+        <div className="flex items-center gap-2">
+          <SlidersHorizontal className="w-5 h-5 text-cyan-400" />
+          <h3 className="text-sm sm:text-base font-bold text-white">إعدادات المخاطر والاستراتيجية</h3>
+        </div>
+
+        <div className="grid grid-cols-2 gap-3 text-xs">
+          <label className="space-y-1">
+            <span className="text-slate-300">المخاطرة لكل صفقة (%)</span>
+            <input
+              type="number"
+              step="0.1"
+              min="0.1"
+              max="5"
+              value={form.maxRiskPerTradePct}
+              onChange={(e) => setForm({ ...form, maxRiskPerTradePct: Number(e.target.value) })}
+              className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-white font-mono"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-slate-300">الحد الأقصى للخسارة اليومية (%)</span>
+            <input
+              type="number"
+              step="0.5"
+              min="0.5"
+              max="25"
+              value={form.maxDailyLossPct}
+              onChange={(e) => setForm({ ...form, maxDailyLossPct: Number(e.target.value) })}
+              className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-white font-mono"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-slate-300">سقف الرافعة المالية (x)</span>
+            <input
+              type="number"
+              min="1"
+              max="125"
+              value={form.maxLeveragePolicy}
+              onChange={(e) => setForm({ ...form, maxLeveragePolicy: Number(e.target.value) })}
+              className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-white font-mono"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-slate-300">أقصى صفقات مفتوحة</span>
+            <input
+              type="number"
+              min="1"
+              max="10"
+              value={form.maxOpenPositions}
+              onChange={(e) => setForm({ ...form, maxOpenPositions: Number(e.target.value) })}
+              className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-white font-mono"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-slate-300">أدنى احتمال ML معاير</span>
+            <input
+              type="number"
+              step="0.01"
+              min="0.45"
+              max="0.95"
+              value={form.minMlProbability}
+              onChange={(e) => setForm({ ...form, minMlProbability: Number(e.target.value) })}
+              className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-white font-mono"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-slate-300">أدنى عائد/مخاطرة بعد الرسوم</span>
+            <input
+              type="number"
+              step="0.1"
+              min="1.0"
+              max="5.0"
+              value={form.minNetRr}
+              onChange={(e) => setForm({ ...form, minNetRr: Number(e.target.value) })}
+              className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-white font-mono"
+            />
+          </label>
+        </div>
+
+        <div className="space-y-2 pt-1 text-xs">
+          <label className="flex items-center justify-between rounded-xl bg-slate-900/60 border border-slate-800 px-3 py-2.5">
+            <span>تفعيل Liquidity Reversal (Sweep + Reclaim)</span>
+            <input
+              type="checkbox"
+              checked={form.enableLiquidityReversal}
+              onChange={(e) => setForm({ ...form, enableLiquidityReversal: e.target.checked })}
+              className="h-4 w-4 accent-emerald-500"
+            />
+          </label>
+          <label className="flex items-center justify-between rounded-xl bg-slate-900/60 border border-slate-800 px-3 py-2.5">
+            <span>تفعيل Momentum Harvest</span>
+            <input
+              type="checkbox"
+              checked={form.enableMomentumHarvest}
+              onChange={(e) => setForm({ ...form, enableMomentumHarvest: e.target.checked })}
+              className="h-4 w-4 accent-emerald-500"
+            />
+          </label>
+          <label className="flex items-center justify-between rounded-xl bg-slate-900/60 border border-slate-800 px-3 py-2.5">
+            <span>أولوية اختيارية للعملات منخفضة السعر الاسمي (PEPE/SHIB/BONK)</span>
+            <input
+              type="checkbox"
+              checked={form.preferLowNominalPrice}
+              onChange={(e) => setForm({ ...form, preferLowNominalPrice: e.target.checked })}
+              className="h-4 w-4 accent-emerald-500"
+            />
+          </label>
+        </div>
+
+        {saveMsg && (
+          <div className="rounded-xl bg-cyan-950/50 border border-cyan-500/30 p-2.5 text-xs text-cyan-200">
+            {saveMsg}
+          </div>
+        )}
+
+        <button
+          type="submit"
+          disabled={saving}
+          className="w-full flex items-center justify-center gap-2 rounded-xl bg-cyan-500/20 border border-cyan-400/40 py-2.5 text-xs font-bold text-cyan-200 hover:bg-cyan-500/30 min-h-[44px]"
+        >
+          <Save className="w-4 h-4" />
+          <span>{saving ? 'جاري الحفظ...' : 'حفظ إعدادات المحرك'}</span>
+        </button>
+      </form>
+
+      {/* Web Push & PWA Install Card */}
+      <div className="glass-card rounded-2xl p-4 space-y-3">
+        <div className="flex items-center gap-2">
+          <Bell className="w-5 h-5 text-emerald-400" />
+          <h3 className="text-sm font-bold text-white">إشعارات Web Push وتطبيق الجوال (PWA)</h3>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5">
+          <button
+            type="button"
+            onClick={handleEnablePush}
+            className="rounded-xl bg-emerald-500/15 border border-emerald-400/30 py-2.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 min-h-[44px]"
+          >
+            تفعيل الإشعارات
+          </button>
+          <button
+            type="button"
+            onClick={handleTestPush}
+            className="rounded-xl bg-slate-800/80 border border-slate-700 py-2.5 text-xs font-semibold text-slate-200 hover:bg-slate-800 min-h-[44px]"
+          >
+            إرسال إشعار تجريبي
+          </button>
+        </div>
+
+        {pushStatus && <p className="text-xs text-cyan-300">{pushStatus}</p>}
+
+        {!isInstalled && (isInstallable || isIOS) && (
+          <button
+            type="button"
+            onClick={() => (isInstallable ? void install() : setShowIosHelp(!showIosHelp))}
+            className="w-full flex items-center justify-center gap-2 rounded-xl bg-emerald-500/20 border border-emerald-400/40 py-2.5 text-xs font-bold text-emerald-200 min-h-[44px]"
+          >
+            <Download className="w-4 h-4" />
+            <span>تثبيت NIZAR QUANT SCALPER كتطبيق PWA</span>
+          </button>
+        )}
+
+        {showIosHelp && (
+          <p className="text-xs text-slate-300 bg-slate-900/70 rounded-xl p-2.5 border border-slate-800">
+            على iPhone / iPad: اضغط على زر المشاركة (Share) في Safari ثم اختر «إضافة إلى الشاشة الرئيسية».
+          </p>
+        )}
+      </div>
+
+      {/* Emergency Stop Control */}
+      <div className="rounded-2xl bg-rose-950/35 border border-rose-500/40 p-4 space-y-2.5">
+        <div className="flex items-center gap-2 text-rose-300">
+          <ShieldAlert className="w-5 h-5" />
+          <h3 className="text-sm font-bold">إيقاف الطوارئ (Emergency Stop)</h3>
+        </div>
+        <p className="text-xs text-rose-200/80">
+          يوقف التداول الآلي فوراً، ويغلق جميع الصفقات المفتوحة على المحرك لحماية رأس المال.
+        </p>
+        <button
+          type="button"
+          onClick={() => void onEmergencyStop()}
+          className="w-full flex items-center justify-center gap-2 rounded-xl bg-rose-600/80 hover:bg-rose-600 py-2.5 text-xs font-bold text-white min-h-[44px]"
+        >
+          <OctagonAlert className="w-4 h-4" />
+          <span>تنفيذ الإيقاف الطارئ الآن</span>
+        </button>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,671 @@
+'use client';
+
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  BarChart3,
+  Download,
+  FileText,
+  Home,
+  Menu,
+  Pause,
+  Play,
+  RefreshCw,
+  Settings,
+  ShieldAlert,
+  TrendingUp,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import { useOnlineStatus, usePWAInstall } from '@/hooks/usePWAInstall';
+import { BullBackdropSvg } from './BullBackdropSvg';
+import { DashboardHome } from './DashboardHome';
+import { HistoryView } from './HistoryView';
+import { SettingsView } from './SettingsView';
+import { StatsMlView } from './StatsMlView';
+import type { DashboardData } from './types';
+
+type ActiveTab = 'home' | 'stats' | 'history' | 'settings';
+
+const INITIAL_DASHBOARD: DashboardData = {
+  source: 'init',
+  engineOnline: false,
+  engineState: 'STOPPED',
+  binancePublicConnected: false,
+  account: {
+    connected: false,
+    canTrade: false,
+    canWithdraw: false,
+    feeTier: 0,
+    totalWalletBalance: 0,
+    availableBalance: 0,
+    totalUnrealizedProfit: 0,
+    totalMarginBalance: 0,
+    totalMaintMargin: 0,
+    totalInitialMargin: 0,
+    sessionRealizedPnl: 0,
+    cumulativeRealizedPnl: 0,
+    lastSyncedAt: 0,
+  },
+  settings: {
+    tradingEnabled: false,
+    maxRiskPerTradePct: 0.8,
+    maxDailyLossPct: 3.0,
+    maxOpenPositions: 2,
+    maxAggregateExposurePct: 200,
+    maxLeveragePolicy: 20,
+    consecutiveLossLimit: 3,
+    cooldownMinutes: 15,
+    minMlProbability: 0.56,
+    minNetRr: 1.4,
+    momentumVolumeRatio: 1.3,
+    timeStopSeconds: 240,
+    enableMomentumHarvest: true,
+    enableLiquidityReversal: true,
+    preferLowNominalPrice: true,
+    staleDataThresholdMs: 3500,
+    emergencyStop: false,
+  },
+  openPositions: [],
+  bestOpportunity: null,
+  tradeHistory: [],
+  mlModels: [],
+};
+
+export function TradingApp() {
+  const [data, setData] = useState<DashboardData>(INITIAL_DASHBOARD);
+  const [loading, setLoading] = useState(true);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<ActiveTab>('home');
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [showOpportunityModal, setShowOpportunityModal] = useState(false);
+  const [showPositionsModal, setShowPositionsModal] = useState(false);
+  const [showStartConfirm, setShowStartConfirm] = useState(false);
+  const [controlBusy, setControlBusy] = useState(false);
+  const [actionFeedback, setActionFeedback] = useState<string | null>(null);
+
+  const isOnline = useOnlineStatus();
+  const { isInstallable, isInstalled, install } = usePWAInstall();
+
+  const fetchDashboard = useCallback(async () => {
+    try {
+      const resp = await fetch('/api/dashboard', { cache: 'no-store' });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const json = (await resp.json()) as DashboardData;
+      setData(json);
+      setFetchError(null);
+    } catch (err) {
+      setFetchError(err instanceof Error ? err.message : 'تعذر تحديث بيانات المحرك');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const initial = setTimeout(() => {
+      void fetchDashboard();
+    }, 0);
+    const timer = setInterval(() => {
+      void fetchDashboard();
+    }, 8000);
+    return () => {
+      clearTimeout(initial);
+      clearInterval(timer);
+    };
+  }, [fetchDashboard]);
+
+  // Register Service Worker for PWA & VAPID Push
+  useEffect(() => {
+    if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').catch(() => undefined);
+    }
+  }, []);
+
+  const isTradingActive =
+    data.settings.tradingEnabled && !data.settings.emergencyStop && data.engineState === 'TRADING';
+
+  const handleEngineControl = async (
+    action: 'START_TRADING' | 'STOP_TRADING' | 'EMERGENCY_STOP'
+  ) => {
+    setControlBusy(true);
+    setActionFeedback(null);
+    try {
+      const resp = await fetch('/api/engine/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      });
+      const json = (await resp.json()) as { ok: boolean; error?: string };
+      if (!json.ok) {
+        setActionFeedback(json.error ?? 'تعذر تغيير حالة المحرك');
+      } else {
+        setActionFeedback(
+          action === 'START_TRADING'
+            ? 'تم تفعيل المحرك للتداول الحقيقي.'
+            : action === 'STOP_TRADING'
+              ? 'تم إيقاف فتح الصفقات الجديدة.'
+              : 'تم تفعيل الإيقاف الطارئ.'
+        );
+      }
+      await fetchDashboard();
+    } catch (err) {
+      setActionFeedback(err instanceof Error ? err.message : 'خطأ في الاتصال');
+    } finally {
+      setControlBusy(false);
+      setShowStartConfirm(false);
+    }
+  };
+
+  const handleClosePosition = async (symbol: string) => {
+    const resp = await fetch('/api/engine/control', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'CLOSE_POSITION', symbol }),
+    });
+    const json = (await resp.json()) as { ok: boolean; error?: string };
+    if (!json.ok) {
+      setActionFeedback(json.error ?? 'فشل إغلاق الصفقة');
+    }
+    await fetchDashboard();
+  };
+
+  const connectionLabel = data.account.connected
+    ? 'متصل'
+    : data.binancePublicConnected
+      ? 'فحص عام'
+      : 'غير متصل';
+
+  const connectionTone = data.account.connected
+    ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+    : data.binancePublicConnected
+      ? 'bg-cyan-500/15 border-cyan-400/40 text-cyan-200'
+      : 'bg-rose-500/15 border-rose-400/40 text-rose-300';
+
+  const connectionDot = data.account.connected
+    ? 'bg-emerald-400'
+    : data.binancePublicConnected
+      ? 'bg-cyan-400'
+      : 'bg-rose-400';
+
+  return (
+    <div className="relative min-h-screen bg-[#03080b] text-slate-50 flex flex-col">
+      <BullBackdropSvg />
+
+      {/* Offline Banner */}
+      {!isOnline && (
+        <div className="fixed top-2 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 rounded-full bg-amber-600/95 px-3 py-1 text-xs font-semibold text-white shadow-lg">
+          <WifiOff className="w-3.5 h-3.5" />
+          <span>لا يوجد اتصال بالإنترنت</span>
+        </div>
+      )}
+
+      {/* Main Responsive Shell Container */}
+      <div className="relative z-10 w-full max-w-lg lg:max-w-5xl mx-auto px-3.5 sm:px-6 pt-3 pb-28 flex-1">
+        {/* =================================================================
+            TOP HEADER (Faithful to Reference Screenshot)
+           ================================================================= */}
+        <header className="flex items-center justify-between gap-2 pb-3">
+          {/* Menu Trigger + Real Connection Status Pill */}
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              aria-label="القائمة الجانبية"
+              onClick={() => setDrawerOpen(true)}
+              className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-200 hover:bg-slate-800/60"
+            >
+              <Menu className="w-6 h-6" />
+            </button>
+
+            <div
+              className={`flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold whitespace-nowrap ${connectionTone}`}
+            >
+              <span className={`w-2 h-2 rounded-full ${connectionDot}`} />
+              <span>{connectionLabel}</span>
+            </div>
+          </div>
+
+          {/* Center Brand Title: NIZAR QUANT SCALPER */}
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="text-left leading-none" dir="ltr">
+              <div className="flex items-center gap-1.5">
+                <span className="text-sm sm:text-lg font-extrabold tracking-tight text-white font-[family-name:var(--font-jakarta)] whitespace-nowrap">
+                  NIZAR QUANT
+                </span>
+              </div>
+              <div className="text-sm sm:text-lg font-extrabold tracking-wide text-emerald-400 font-[family-name:var(--font-jakarta)] leading-none">
+                SCALPER
+              </div>
+              <div className="hidden sm:block text-[9px] text-slate-300/80 tracking-wide mt-0.5">
+                Adaptive Mathematical Futures Engine
+              </div>
+            </div>
+            <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-400/30 flex items-center justify-center text-emerald-400 shrink-0">
+              <TrendingUp className="w-5 h-5" />
+            </div>
+          </div>
+
+          {/* Binance Diamond Mark */}
+          <div className="flex flex-col items-center justify-center shrink-0">
+            <svg viewBox="0 0 32 32" className="w-6 h-6 sm:w-7 sm:h-7" aria-hidden="true">
+              <path
+                d="M16 3 L21.5 8.5 L18.7 11.3 L16 8.6 L13.3 11.3 L10.5 8.5 Z M7.5 11.5 L10.3 14.3 L7.5 17.1 L4.7 14.3 Z M24.5 11.5 L27.3 14.3 L24.5 17.1 L21.7 14.3 Z M16 11.8 L20.2 16 L16 20.2 L11.8 16 Z M16 23.4 L18.7 20.7 L21.5 23.5 L16 29 L10.5 23.5 L13.3 20.7 Z"
+                fill="#F3BA2F"
+              />
+            </svg>
+            <span className="text-[9px] font-bold tracking-wider text-[#F3BA2F] font-[family-name:var(--font-jakarta)]">
+              BINANCE
+            </span>
+          </div>
+        </header>
+
+        {/* Mobile-only compact engine subtitle */}
+        <p className="sm:hidden text-center text-[10px] text-slate-300/80 -mt-2 mb-2 tracking-wide">
+          Adaptive Mathematical Futures Engine
+        </p>
+
+        {/* Action Feedback / Real Error Banner */}
+        {(actionFeedback || fetchError || data.account.error) && (
+          <div className="mb-3 rounded-xl bg-slate-900/85 border border-cyan-500/30 px-3 py-2 text-xs text-slate-200 flex items-center justify-between gap-2">
+            <span>{actionFeedback || fetchError || data.account.error}</span>
+            <button
+              type="button"
+              onClick={() => {
+                setActionFeedback(null);
+                setFetchError(null);
+              }}
+              className="text-slate-400 hover:text-white p-1"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Active View Content */}
+        {activeTab === 'home' && (
+          <DashboardHome
+            data={data}
+            loading={loading}
+            onOpenPositions={() => setShowPositionsModal(true)}
+            onOpenStats={() => setActiveTab('stats')}
+            onInspectOpportunity={() => setShowOpportunityModal(true)}
+            onOpenSettings={() => setActiveTab('settings')}
+          />
+        )}
+
+        {activeTab === 'stats' && <StatsMlView data={data} onRefresh={fetchDashboard} />}
+
+        {activeTab === 'history' && (
+          <HistoryView data={data} onClosePosition={handleClosePosition} />
+        )}
+
+        {activeTab === 'settings' && (
+          <SettingsView
+            data={data}
+            onRefresh={fetchDashboard}
+            onEmergencyStop={() => handleEngineControl('EMERGENCY_STOP')}
+          />
+        )}
+      </div>
+
+      {/* =================================================================
+          FIXED BOTTOM NAVIGATION BAR + CENTER PLAY/STOP CIRCLE
+          (Exact match to reference screenshot; <= 15% mobile height)
+         ================================================================= */}
+      <nav
+        aria-label="التنقل الرئيسي"
+        className="fixed bottom-0 left-0 right-0 z-40 bg-[#051015]/95 backdrop-blur-xl border-t border-emerald-400/20 shadow-[0_-10px_35px_rgba(0,0,0,0.75)]"
+      >
+        <div className="max-w-lg lg:max-w-5xl mx-auto grid grid-cols-5 items-center h-[70px] px-1">
+          <button
+            type="button"
+            onClick={() => setActiveTab('home')}
+            className={`relative flex flex-col items-center justify-center min-h-[48px] text-[11px] font-semibold transition-colors ${
+              activeTab === 'home' ? 'text-emerald-400' : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Home className="w-5 h-5 mb-0.5" />
+            <span>الرئيسية</span>
+            {activeTab === 'home' && (
+              <span className="absolute bottom-0.5 w-8 h-0.5 rounded-full bg-emerald-400" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('stats')}
+            className={`relative flex flex-col items-center justify-center min-h-[48px] text-[11px] font-semibold transition-colors ${
+              activeTab === 'stats' ? 'text-emerald-400' : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <BarChart3 className="w-5 h-5 mb-0.5" />
+            <span>الاحصائيات</span>
+            {activeTab === 'stats' && (
+              <span className="absolute bottom-0.5 w-8 h-0.5 rounded-full bg-emerald-400" />
+            )}
+          </button>
+
+          {/* Center Elevated Start / Stop Trading Button */}
+          <div className="flex flex-col items-center justify-center -mt-6">
+            <button
+              type="button"
+              disabled={controlBusy}
+              onClick={() => {
+                if (isTradingActive) {
+                  void handleEngineControl('STOP_TRADING');
+                } else {
+                  setShowStartConfirm(true);
+                }
+              }}
+              aria-label={isTradingActive ? 'إيقاف التداول' : 'بدء التداول'}
+              className={`w-14 h-14 rounded-full flex items-center justify-center border-2 transition-transform active:scale-95 ${
+                isTradingActive
+                  ? 'bg-gradient-to-br from-rose-500 to-amber-500 border-rose-300 shadow-[0_0_24px_rgba(244,63,94,0.55)] text-white'
+                  : 'bg-gradient-to-br from-emerald-400 to-cyan-500 border-emerald-200 shadow-[0_0_24px_rgba(16,185,129,0.6)] text-slate-950'
+              }`}
+            >
+              {isTradingActive ? (
+                <Pause className="w-6 h-6 fill-current" />
+              ) : (
+                <Play className="w-6 h-6 fill-current ml-0.5" />
+              )}
+            </button>
+            <span className="text-[10px] font-bold text-slate-200 mt-1 whitespace-nowrap">
+              {isTradingActive ? 'إيقاف التداول' : 'بدء التداول'}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('history')}
+            className={`relative flex flex-col items-center justify-center min-h-[48px] text-[11px] font-semibold transition-colors ${
+              activeTab === 'history' ? 'text-emerald-400' : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <FileText className="w-5 h-5 mb-0.5" />
+            <span>السجل</span>
+            {activeTab === 'history' && (
+              <span className="absolute bottom-0.5 w-8 h-0.5 rounded-full bg-emerald-400" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('settings')}
+            className={`relative flex flex-col items-center justify-center min-h-[48px] text-[11px] font-semibold transition-colors ${
+              activeTab === 'settings' ? 'text-emerald-400' : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Settings className="w-5 h-5 mb-0.5" />
+            <span>الاعدادات</span>
+            {activeTab === 'settings' && (
+              <span className="absolute bottom-0.5 w-8 h-0.5 rounded-full bg-emerald-400" />
+            )}
+          </button>
+        </div>
+      </nav>
+
+      {/* =================================================================
+          SLIDE-OVER DIAGNOSTICS & PWA DRAWER
+         ================================================================= */}
+      {drawerOpen && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex">
+          <div className="w-80 max-w-[85vw] bg-[#061218] border-l border-emerald-500/25 h-full p-5 flex flex-col justify-between">
+            <div className="space-y-4">
+              <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                <span className="font-bold text-white">حالة النظام والتشخيص</span>
+                <button
+                  type="button"
+                  onClick={() => setDrawerOpen(false)}
+                  className="p-2 text-slate-400 hover:text-white"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="space-y-2.5 text-xs">
+                <div className="flex justify-between">
+                  <span className="text-slate-400">مصدر البيانات:</span>
+                  <span className="text-cyan-300 font-mono">{data.source}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-400">محرك Railway:</span>
+                  <span className={data.engineOnline ? 'text-emerald-400' : 'text-amber-300'}>
+                    {data.engineOnline ? 'يعمل بالخلفية' : 'وضع فحص Vercel'}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-400">حساب Binance:</span>
+                  <span className={data.account.connected ? 'text-emerald-400' : 'text-rose-300'}>
+                    {data.account.connected ? 'متصل ومصادق' : 'غير مربوط'}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-400">الرصيد المتاح:</span>
+                  <span dir="ltr" className="font-mono text-white">
+                    {data.account.availableBalance.toFixed(2)} USDT
+                  </span>
+                </div>
+                {data.engineHeartbeat && (
+                  <>
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">تزامن الوقت (Offset):</span>
+                      <span dir="ltr" className="font-mono text-slate-200">
+                        {data.engineHeartbeat.server_time_offset_ms} ms
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">نموذج ML النشط:</span>
+                      <span dir="ltr" className="font-mono text-emerald-300 truncate max-w-[140px]">
+                        {data.engineHeartbeat.active_model_version ?? 'untrained'}
+                      </span>
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {data.notifications && data.notifications.length > 0 && (
+                <div className="space-y-1.5 pt-2 border-t border-slate-800">
+                  <div className="text-[11px] font-semibold text-slate-400">أحدث الإشعارات:</div>
+                  {data.notifications.slice(0, 3).map((n) => (
+                    <div key={n.id} className="rounded-lg bg-slate-900/70 p-2 text-[11px]">
+                      <div className="font-semibold text-slate-200">{n.title}</div>
+                      <div className="text-slate-400 line-clamp-2">{n.body}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  void fetchDashboard();
+                  setDrawerOpen(false);
+                }}
+                className="w-full flex items-center justify-center gap-2 rounded-xl bg-slate-800 py-2.5 text-xs font-semibold text-white hover:bg-slate-700 min-h-[44px]"
+              >
+                <RefreshCw className="w-4 h-4" />
+                <span>تحديث البيانات الآن</span>
+              </button>
+
+              {!isInstalled && isInstallable && (
+                <button
+                  type="button"
+                  onClick={() => void install()}
+                  className="w-full flex items-center justify-center gap-2 rounded-xl bg-emerald-500/20 border border-emerald-400/40 py-2.5 text-xs font-bold text-emerald-200 min-h-[44px]"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>تثبيت التطبيق (PWA)</span>
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setDrawerOpen(false);
+                setActiveTab('settings');
+              }}
+              className="w-full rounded-xl border border-slate-700 py-2.5 text-xs text-slate-300 hover:bg-slate-800 min-h-[44px]"
+            >
+              إدارة المفاتيح والإعدادات
+            </button>
+          </div>
+          <div className="flex-1" onClick={() => setDrawerOpen(false)} />
+        </div>
+      )}
+
+      {/* =================================================================
+          LIVE TRADING CONFIRMATION MODAL
+         ================================================================= */}
+      {showStartConfirm && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-sm glass-card rounded-2xl p-5 space-y-4">
+            <div className="flex items-center gap-2 text-amber-300">
+              <ShieldAlert className="w-5 h-5" />
+              <h3 className="font-bold text-base">تأكيد تفعيل التداول الحقيقي</h3>
+            </div>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              سيقوم المحرك بإرسال أوامر فعلية إلى حساب Binance USDⓈ-M Futures الحقيقي عند تطابق شروط السيولة واحتمال ML ({(data.settings.minMlProbability * 100).toFixed(0)}%) ومخاطرة ({data.settings.maxRiskPerTradePct}%).
+            </p>
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => setShowStartConfirm(false)}
+                className="rounded-xl bg-slate-800 py-2.5 text-xs font-semibold text-slate-200 min-h-[44px]"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                disabled={controlBusy}
+                onClick={() => void handleEngineControl('START_TRADING')}
+                className="rounded-xl bg-emerald-500 text-slate-950 font-bold py-2.5 text-xs min-h-[44px]"
+              >
+                {controlBusy ? 'جاري التحقق...' : 'تأكيد التشغيل'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =================================================================
+          OPPORTUNITY LIQUIDITY & ORDERFLOW DETAIL MODAL
+         ================================================================= */}
+      {showOpportunityModal && data.bestOpportunity && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="w-full max-w-md glass-card rounded-t-3xl sm:rounded-2xl p-5 space-y-3">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+              <span dir="ltr" className="font-bold text-white text-base">
+                {data.bestOpportunity.symbol} — {data.bestOpportunity.direction}
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowOpportunityModal(false)}
+                className="p-2 text-slate-400 hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <div className="rounded-xl bg-slate-900/70 p-2.5">
+                <div className="text-slate-400">نظام السوق</div>
+                <div className="font-semibold text-cyan-300 mt-0.5">
+                  {data.bestOpportunity.marketRegime}
+                </div>
+              </div>
+              <div className="rounded-xl bg-slate-900/70 p-2.5">
+                <div className="text-slate-400">احتمال ML المعاير</div>
+                <div className="font-semibold text-emerald-300 mt-0.5 tabular-nums">
+                  {data.bestOpportunity.calibratedProbability !== null
+                    ? `${(data.bestOpportunity.calibratedProbability * 100).toFixed(1)}%`
+                    : 'غير مدرّب (بانتظار التدريب)'}
+                </div>
+              </div>
+              <div className="rounded-xl bg-slate-900/70 p-2.5">
+                <div className="text-slate-400">Daily UTC VWAP</div>
+                <div dir="ltr" className="font-mono text-white mt-0.5">
+                  {data.bestOpportunity.vwap.toFixed(6)}
+                </div>
+              </div>
+              <div className="rounded-xl bg-slate-900/70 p-2.5">
+                <div className="text-slate-400">اختلال دفتر الأوامر L5</div>
+                <div dir="ltr" className="font-mono text-white mt-0.5">
+                  {(data.bestOpportunity.orderbookImbalanceL5 * 100).toFixed(1)}%
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-1 text-xs">
+              <div className="text-slate-400 font-semibold">التحليل الهيكلي:</div>
+              {data.bestOpportunity.rationale.map((line, i) => (
+                <div key={i} className="text-slate-200 bg-slate-900/50 rounded-lg px-2.5 py-1.5">
+                  {line}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =================================================================
+          OPEN POSITIONS MODAL
+         ================================================================= */}
+      {showPositionsModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="w-full max-w-md glass-card-cyan rounded-t-3xl sm:rounded-2xl p-5 space-y-3">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+              <span className="font-bold text-white">الصفقات المفتوحة ({data.openPositions.length})</span>
+              <button
+                type="button"
+                onClick={() => setShowPositionsModal(false)}
+                className="p-2 text-slate-400 hover:text-white"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {data.openPositions.length === 0 ? (
+              <p className="text-xs text-slate-400 py-4 text-center">
+                لا توجد صفقات مفتوحة حالياً على Binance Futures.
+              </p>
+            ) : (
+              <div className="space-y-2.5 max-h-[60vh] overflow-y-auto">
+                {data.openPositions.map((p) => (
+                  <div
+                    key={p.symbol}
+                    className="rounded-xl bg-slate-900/80 border border-slate-800 p-3 text-xs space-y-2"
+                  >
+                    <div className="flex justify-between font-bold">
+                      <span dir="ltr">
+                        {p.symbol} ({p.direction} {p.leverage}x)
+                      </span>
+                      <span
+                        dir="ltr"
+                        className={p.unrealizedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}
+                      >
+                        {p.unrealizedPnl >= 0 ? '+' : ''}
+                        {p.unrealizedPnl.toFixed(4)} USDT
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-400 tabular-nums">
+                      الدخول: {p.entryPrice} | المارك: {p.markPrice} | التصفية: {p.liquidationPrice}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleClosePosition(p.symbol)}
+                      className="w-full rounded-lg bg-rose-500/20 border border-rose-500/40 py-2 text-rose-200 font-semibold"
+                    >
+                      إغلاق الصفقة فوراً
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

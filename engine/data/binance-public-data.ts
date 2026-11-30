@@ -1,0 +1,133 @@
+import zlib from 'node:zlib';
+import type { BinanceFuturesRestClient } from '../binance/rest-client';
+import type { Candle } from '../types';
+import { logEvent } from '../utils/logger';
+
+/**
+ * Fetches real historical USD-M Futures candles from Binance Futures REST API.
+ */
+export async function fetchRealHistoricalKlines(
+  restClient: BinanceFuturesRestClient,
+  symbol: string,
+  bars1m = 600
+): Promise<{
+  candles1m: Candle[];
+  candles5m: Candle[];
+  candles15m: Candle[];
+}> {
+  const safeLimit = Math.min(1500, Math.max(120, bars1m));
+  const [candles1m, candles5m, candles15m] = await Promise.all([
+    restClient.getKlines(symbol, '1m', safeLimit),
+    restClient.getKlines(symbol, '5m', Math.ceil(safeLimit / 5) + 30),
+    restClient.getKlines(symbol, '15m', Math.ceil(safeLimit / 15) + 30),
+  ]);
+
+  logEvent('INFO', 'historical_data', 'Fetched real Binance USD-M Futures historical klines', {
+    symbol,
+    bars1m: candles1m.length,
+    bars5m: candles5m.length,
+    bars15m: candles15m.length,
+  });
+
+  return { candles1m, candles5m, candles15m };
+}
+
+export function getBinancePublicVisionDailyKlineUrl(
+  symbol: string,
+  interval: '1m' | '5m' | '15m' | '1h',
+  utcDateStr: string // YYYY-MM-DD
+): string {
+  return `https://data.binance.vision/data/futures/um/daily/klines/${symbol}/${interval}/${symbol}-${interval}-${utcDateStr}.zip`;
+}
+
+/**
+ * Pure Node.js single-entry ZIP CSV parser for Binance Public Data Vision archives.
+ * Extracts standard PKZIP local file header (compression method 8 deflate or 0 stored)
+ * and parses Binance Futures CSV rows into validated Candle objects.
+ */
+export function parseBinanceVisionZipCsv(zipBuffer: Buffer): Candle[] {
+  // Local file header signature: 0x04034b50
+  if (zipBuffer.length < 30 || zipBuffer.readUInt32LE(0) !== 0x04034b50) {
+    throw new Error('Invalid ZIP header for Binance Public Data archive.');
+  }
+
+  const compressionMethod = zipBuffer.readUInt16LE(8);
+  const compressedSize = zipBuffer.readUInt32LE(18);
+  const fileNameLen = zipBuffer.readUInt16LE(26);
+  const extraLen = zipBuffer.readUInt16LE(28);
+  const dataStart = 30 + fileNameLen + extraLen;
+
+  // Locate Central Directory signature (0x02014b50) if bit 3 data descriptor set compressedSize to 0
+  let sliceEnd = compressedSize > 0 ? dataStart + compressedSize : zipBuffer.length;
+  if (compressedSize === 0) {
+    const cdOffset = zipBuffer.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]), dataStart);
+    if (cdOffset !== -1) {
+      // Data descriptor (12 or 16 bytes) may precede central directory
+      sliceEnd = cdOffset;
+    }
+  }
+
+  const compressedData = zipBuffer.subarray(dataStart, sliceEnd);
+  let csvText: string;
+
+  if (compressionMethod === 0) {
+    csvText = compressedData.toString('utf8');
+  } else if (compressionMethod === 8) {
+    csvText = zlib.inflateRawSync(compressedData).toString('utf8');
+  } else {
+    throw new Error(`Unsupported ZIP compression method: ${compressionMethod}`);
+  }
+
+  const lines = csvText.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  const candles: Candle[] = [];
+
+  for (const line of lines) {
+    if (line.startsWith('open_time')) continue; // Skip header row
+    const cols = line.split(',');
+    if (cols.length < 11) continue;
+    const openTime = Number(cols[0]);
+    const open = Number(cols[1]);
+    const high = Number(cols[2]);
+    const low = Number(cols[3]);
+    const close = Number(cols[4]);
+    const volume = Number(cols[5]);
+    const closeTime = Number(cols[6]);
+    const quoteVolume = Number(cols[7]);
+    const trades = Number(cols[8]);
+    const takerBuyBaseVolume = Number(cols[9]);
+    const takerBuyQuoteVolume = Number(cols[10]);
+
+    if (!Number.isFinite(openTime) || !Number.isFinite(close) || close <= 0) continue;
+
+    candles.push({
+      openTime,
+      closeTime,
+      open,
+      high,
+      low,
+      close,
+      volume,
+      quoteVolume,
+      trades,
+      takerBuyBaseVolume,
+      takerBuyQuoteVolume,
+      isClosed: true,
+    });
+  }
+
+  return candles;
+}
+
+export async function downloadBinancePublicVisionKlines(
+  symbol: string,
+  interval: '1m' | '5m' | '15m' | '1h',
+  utcDateStr: string
+): Promise<Candle[]> {
+  const url = getBinancePublicVisionDailyKlineUrl(symbol, interval, utcDateStr);
+  const resp = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(15_000) });
+  if (!resp.ok) {
+    throw new Error(`Binance Public Data Vision returned HTTP ${resp.status} for ${url}`);
+  }
+  const buf = Buffer.from(await resp.arrayBuffer());
+  return parseBinanceVisionZipCsv(buf);
+}
