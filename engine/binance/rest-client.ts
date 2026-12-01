@@ -64,6 +64,22 @@ export class BinanceFuturesRestClient {
   private apiSecret: string;
   private timeOffsetMs = 0;
   private lastTimeSyncAt = 0;
+  private cachedRestrictions: {
+    data: {
+      available: boolean;
+      ipRestrict?: boolean;
+      enableReading?: boolean;
+      enableFutures?: boolean;
+      enableWithdrawals?: boolean;
+      enableInternalTransfer?: boolean;
+      permitsUniversalTransfer?: boolean;
+      enableSpotAndMarginTrading?: boolean;
+      enableMargin?: boolean;
+      errorCode?: number;
+      error?: string;
+    };
+    fetchedAt: number;
+  } | null = null;
   private rateLimit: RateLimitState = {
     usedWeight1m: 0,
     orderCount10s: 0,
@@ -86,6 +102,7 @@ export class BinanceFuturesRestClient {
   public updateCredentials(apiKey: string, apiSecret: string): void {
     this.apiKey = apiKey.trim();
     this.apiSecret = apiSecret.trim();
+    this.cachedRestrictions = null;
   }
 
   public getRateLimitState(): RateLimitState {
@@ -436,10 +453,17 @@ export class BinanceFuturesRestClient {
   public async getApiKeyRestrictions(): Promise<{
     available: boolean;
     ipRestrict?: boolean;
+    enableReading?: boolean;
     enableFutures?: boolean;
     enableWithdrawals?: boolean;
+    enableInternalTransfer?: boolean;
+    permitsUniversalTransfer?: boolean;
+    enableSpotAndMarginTrading?: boolean;
+    enableMargin?: boolean;
+    errorCode?: number;
+    error?: string;
   }> {
-    if (!this.hasCredentials()) return { available: false };
+    if (!this.hasCredentials()) return { available: false, error: 'Missing API credentials' };
     try {
       await this.ensureTimeSynced();
       const timestamp = Date.now() + this.timeOffsetMs;
@@ -453,20 +477,47 @@ export class BinanceFuturesRestClient {
         cache: 'no-store',
         signal: AbortSignal.timeout(4000),
       });
-      if (!resp.ok) return { available: false };
+      if (!resp.ok) {
+        let errorCode: number | undefined;
+        let errorMsg = `HTTP ${resp.status}`;
+        try {
+          const errJson = (await resp.json()) as { code?: number; msg?: string };
+          if (typeof errJson.code === 'number') errorCode = errJson.code;
+          if (errJson.msg) errorMsg = `${errJson.msg}${errorCode !== undefined ? ` (${errorCode})` : ''}`;
+        } catch {
+          // keep HTTP status fallback
+        }
+        return { available: false, errorCode, error: errorMsg };
+      }
       const data = (await resp.json()) as {
         ipRestrict?: boolean;
+        enableReading?: boolean;
         enableFutures?: boolean;
         enableWithdrawals?: boolean;
+        enableInternalTransfer?: boolean;
+        permitsUniversalTransfer?: boolean;
+        enableSpotAndMarginTrading?: boolean;
+        enableMargin?: boolean;
       };
-      return {
+      const result = {
         available: true,
         ipRestrict: Boolean(data.ipRestrict),
+        // Calling /sapi/v1/account/apiRestrictions itself requires Read permission; treat omitted enableReading as true unless explicitly false.
+        enableReading: data.enableReading !== undefined ? Boolean(data.enableReading) : true,
         enableFutures: Boolean(data.enableFutures),
         enableWithdrawals: Boolean(data.enableWithdrawals),
+        enableInternalTransfer: Boolean(data.enableInternalTransfer),
+        permitsUniversalTransfer: Boolean(data.permitsUniversalTransfer),
+        enableSpotAndMarginTrading: Boolean(data.enableSpotAndMarginTrading),
+        enableMargin: Boolean(data.enableMargin),
       };
-    } catch {
-      return { available: false };
+      this.cachedRestrictions = { data: result, fetchedAt: Date.now() };
+      return result;
+    } catch (err) {
+      return {
+        available: false,
+        error: err instanceof Error ? err.message : 'Failed to query apiRestrictions',
+      };
     }
   }
 
@@ -493,6 +544,24 @@ export class BinanceFuturesRestClient {
     feeTier: number;
     totalWalletBalance: number;
     availableBalance: number;
+    failedPermission?:
+      | 'enableWithdrawals'
+      | 'enableFutures'
+      | 'enableReading'
+      | 'account.canTrade'
+      | 'apiRestrictions';
+    permissions?: {
+      enableReading: boolean;
+      enableFutures: boolean;
+      enableWithdrawals: boolean;
+      enableInternalTransfer: boolean;
+      permitsUniversalTransfer: boolean;
+      enableSpotAndMarginTrading: boolean;
+      enableMargin: boolean;
+      accountCanTrade: boolean;
+      accountCanWithdraw: boolean;
+      restrictionsAvailable: boolean;
+    };
     error?: string;
   }> {
     try {
@@ -509,17 +578,122 @@ export class BinanceFuturesRestClient {
         this.getServerEgressIp(),
       ]);
 
-      const withdrawEnabled = Boolean(account.canWithdraw || restrictions.enableWithdrawals);
+      const isTestnet = this.baseUrl.includes('testnet');
+      // IMPORTANT: /fapi/v2/account `canWithdraw` reflects Futures *account* withdrawal standing
+      // (true on nearly all unlocked Binance accounts), NOT the API key's `enableWithdrawals` flag!
+      // API key withdrawal permission comes strictly from /sapi/v1/account/apiRestrictions `enableWithdrawals`.
+      const apiWithdrawalsEnabled = restrictions.available ? restrictions.enableWithdrawals === true : false;
+      const apiReadingEnabled = restrictions.available ? restrictions.enableReading !== false : isTestnet;
+      const apiFuturesEnabled = restrictions.available
+        ? restrictions.enableFutures === true
+        : Boolean(account.canTrade);
+      const accountFuturesTradingEnabled = Boolean(account.canTrade);
+      const canTrade = accountFuturesTradingEnabled && apiFuturesEnabled;
+
+      const permissions = {
+        enableReading: apiReadingEnabled,
+        enableFutures: apiFuturesEnabled,
+        enableWithdrawals: apiWithdrawalsEnabled,
+        enableInternalTransfer: Boolean(restrictions.enableInternalTransfer),
+        permitsUniversalTransfer: Boolean(restrictions.permitsUniversalTransfer),
+        enableSpotAndMarginTrading: Boolean(restrictions.enableSpotAndMarginTrading),
+        enableMargin: Boolean(restrictions.enableMargin),
+        accountCanTrade: accountFuturesTradingEnabled,
+        accountCanWithdraw: Boolean(account.canWithdraw),
+        restrictionsAvailable: restrictions.available,
+      };
+
+      if (apiWithdrawalsEnabled) {
+        return {
+          valid: true,
+          canTrade,
+          canWithdraw: true,
+          ipRestricted: restrictions.ipRestrict,
+          serverEgressIp: egressIp,
+          feeTier: account.feeTier,
+          totalWalletBalance: Number(account.totalWalletBalance),
+          availableBalance: Number(account.availableBalance),
+          failedPermission: 'enableWithdrawals',
+          permissions,
+          error:
+            'تم رفض المفتاح أمنياً: صلاحية السحب (enableWithdrawals) مفعّلة على مفتاح API! يرجى تعطيل صلاحية السحب وإبقاء القراءة وFutures فقط.',
+        };
+      }
+
+      if (!isTestnet && !restrictions.available) {
+        return {
+          valid: false,
+          canTrade: false,
+          canWithdraw: false,
+          ipRestricted: restrictions.ipRestrict,
+          serverEgressIp: egressIp,
+          feeTier: account.feeTier,
+          totalWalletBalance: Number(account.totalWalletBalance),
+          availableBalance: Number(account.availableBalance),
+          failedPermission: 'apiRestrictions',
+          permissions,
+          error: `تعذر التحقق من صلاحيات مفتاح API عبر /sapi/v1/account/apiRestrictions (${restrictions.error ?? 'غير متاح'}). تأكد من تفعيل صلاحية القراءة (Enable Reading) وأن عنوان IP مسموح به.`,
+        };
+      }
+
+      if (!apiReadingEnabled) {
+        return {
+          valid: false,
+          canTrade: false,
+          canWithdraw: false,
+          ipRestricted: restrictions.ipRestrict,
+          serverEgressIp: egressIp,
+          feeTier: account.feeTier,
+          totalWalletBalance: Number(account.totalWalletBalance),
+          availableBalance: Number(account.availableBalance),
+          failedPermission: 'enableReading',
+          permissions,
+          error: 'فشل التحقق من صلاحيات مفتاح API: صلاحية القراءة (enableReading) غير مفعّلة.',
+        };
+      }
+
+      if (!apiFuturesEnabled) {
+        return {
+          valid: true,
+          canTrade: false,
+          canWithdraw: false,
+          ipRestricted: restrictions.ipRestrict,
+          serverEgressIp: egressIp,
+          feeTier: account.feeTier,
+          totalWalletBalance: Number(account.totalWalletBalance),
+          availableBalance: Number(account.availableBalance),
+          failedPermission: 'enableFutures',
+          permissions,
+          error: 'فشل التحقق من صلاحيات مفتاح API: صلاحية العقود الآجلة (enableFutures) غير مفعّلة على المفتاح.',
+        };
+      }
+
+      if (!accountFuturesTradingEnabled) {
+        return {
+          valid: true,
+          canTrade: false,
+          canWithdraw: false,
+          ipRestricted: restrictions.ipRestrict,
+          serverEgressIp: egressIp,
+          feeTier: account.feeTier,
+          totalWalletBalance: Number(account.totalWalletBalance),
+          availableBalance: Number(account.availableBalance),
+          failedPermission: 'account.canTrade',
+          permissions,
+          error: 'فشل التحقق: التداول على حساب العقود الآجلة (account.canTrade) معطّل في حساب Binance.',
+        };
+      }
 
       return {
         valid: true,
-        canTrade: Boolean(account.canTrade && (restrictions.available ? restrictions.enableFutures !== false : true)),
-        canWithdraw: withdrawEnabled,
+        canTrade: true,
+        canWithdraw: false,
         ipRestricted: restrictions.ipRestrict,
         serverEgressIp: egressIp,
         feeTier: account.feeTier,
         totalWalletBalance: Number(account.totalWalletBalance),
         availableBalance: Number(account.availableBalance),
+        permissions,
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unknown Binance verification failure';
@@ -548,10 +722,22 @@ export class BinanceFuturesRestClient {
       totalInitialMargin: string;
     }>('GET', '/fapi/v2/account');
 
+    let restrictions =
+      this.cachedRestrictions && Date.now() - this.cachedRestrictions.fetchedAt < 5 * 60_000
+        ? this.cachedRestrictions.data
+        : null;
+    if (!restrictions) {
+      restrictions = await this.getApiKeyRestrictions();
+    }
+
+    // Use API key restrictions for `canWithdraw` and `enableFutures` (NOT Futures account `raw.canWithdraw`!).
+    const apiWithdrawEnabled = restrictions.available ? restrictions.enableWithdrawals === true : false;
+    const apiFuturesAllowed = restrictions.available ? restrictions.enableFutures !== false : true;
+
     return {
       connected: true,
-      canTrade: raw.canTrade,
-      canWithdraw: raw.canWithdraw,
+      canTrade: Boolean(raw.canTrade && apiFuturesAllowed),
+      canWithdraw: apiWithdrawEnabled,
       feeTier: raw.feeTier,
       totalWalletBalance: Number(raw.totalWalletBalance),
       availableBalance: Number(raw.availableBalance),

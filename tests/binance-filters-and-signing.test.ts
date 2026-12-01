@@ -144,7 +144,9 @@ describe('Binance Signing, Contract Filters, REST Client, OrderBook Sync & Secur
     await expect(client.getKlines('BTCUSDT', '1m', 10)).rejects.toThrow(/cooldown/i);
   });
 
-  it('verifies API restrictions including withdrawal flag and server egress IP detection', async () => {
+  it('verifies API restrictions independently: distinguishes fapi account.canWithdraw from sapi enableWithdrawals and checks all permission combinations', async () => {
+    // Case 1: Realistic Binance account where /fapi/v2/account returns canWithdraw:true (account standing),
+    // while API key restrictions have Reading=true, Futures=true, Withdrawals=false, Transfer/Spot/Margin=false -> MUST SUCCEED
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes('/fapi/v1/time')) {
@@ -154,12 +156,12 @@ describe('Binance Signing, Contract Filters, REST Client, OrderBook Sync & Secur
         return new Response(
           JSON.stringify({
             canTrade: true,
-            canWithdraw: false,
+            canWithdraw: true, // Normal Futures account standing — NOT an API key permission!
             feeTier: 0,
-            totalWalletBalance: '100',
-            availableBalance: '100',
+            totalWalletBalance: '250.50',
+            availableBalance: '240.00',
             totalUnrealizedProfit: '0',
-            totalMarginBalance: '100',
+            totalMarginBalance: '250.50',
             totalMaintMargin: '0',
             totalInitialMargin: '0',
           }),
@@ -170,8 +172,13 @@ describe('Binance Signing, Contract Filters, REST Client, OrderBook Sync & Secur
         return new Response(
           JSON.stringify({
             ipRestrict: true,
-            enableWithdrawals: true,
+            enableReading: true,
             enableFutures: true,
+            enableWithdrawals: false,
+            enableInternalTransfer: false,
+            permitsUniversalTransfer: false,
+            enableSpotAndMarginTrading: false,
+            enableMargin: false,
           }),
           { status: 200 }
         );
@@ -183,11 +190,127 @@ describe('Binance Signing, Contract Filters, REST Client, OrderBook Sync & Secur
     }) as typeof fetch;
 
     const client = new BinanceFuturesRestClient({ apiKey: 'testKey123456', apiSecret: 'testSecret123456' });
-    const check = await client.verifyCredentialsAndPermissions();
-    expect(check.valid).toBe(true);
-    expect(check.canWithdraw).toBe(true);
-    expect(check.ipRestricted).toBe(true);
-    expect(check.serverEgressIp).toBe('34.120.55.10');
+    const validCheck = await client.verifyCredentialsAndPermissions();
+    expect(validCheck.valid).toBe(true);
+    expect(validCheck.canTrade).toBe(true);
+    expect(validCheck.canWithdraw).toBe(false);
+    expect(validCheck.failedPermission).toBeUndefined();
+    expect(validCheck.permissions?.accountCanWithdraw).toBe(true);
+    expect(validCheck.permissions?.enableWithdrawals).toBe(false);
+    expect(validCheck.permissions?.enableFutures).toBe(true);
+    expect(validCheck.ipRestricted).toBe(true);
+    expect(validCheck.serverEgressIp).toBe('34.120.55.10');
+
+    // getAccountSnapshot() must also reflect API key enableWithdrawals=false, NOT raw account.canWithdraw=true
+    const snap = await client.getAccountSnapshot();
+    expect(snap.canTrade).toBe(true);
+    expect(snap.canWithdraw).toBe(false);
+
+    // Case 2: Non-withdrawal permissions enabled (universal transfer, internal transfer, spot, margin) while enableWithdrawals=false -> NOT confused with withdrawal
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/fapi/v1/time')) return new Response(JSON.stringify({ serverTime: Date.now() }), { status: 200 });
+      if (url.includes('/fapi/v2/account')) {
+        return new Response(
+          JSON.stringify({ canTrade: true, canWithdraw: true, feeTier: 0, totalWalletBalance: '100', availableBalance: '100' }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/sapi/v1/account/apiRestrictions')) {
+        return new Response(
+          JSON.stringify({
+            ipRestrict: true,
+            enableFutures: true,
+            enableWithdrawals: false,
+            enableInternalTransfer: true,
+            permitsUniversalTransfer: true,
+            enableSpotAndMarginTrading: true,
+            enableMargin: true,
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const transferClient = new BinanceFuturesRestClient({ apiKey: 'testKey123456', apiSecret: 'testSecret123456' });
+    const transferCheck = await transferClient.verifyCredentialsAndPermissions();
+    expect(transferCheck.valid).toBe(true);
+    expect(transferCheck.canTrade).toBe(true);
+    expect(transferCheck.canWithdraw).toBe(false);
+
+    // Case 3: enableWithdrawals=true on API key -> MUST reject even if fapi account.canWithdraw=false
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/fapi/v1/time')) return new Response(JSON.stringify({ serverTime: Date.now() }), { status: 200 });
+      if (url.includes('/fapi/v2/account')) {
+        return new Response(
+          JSON.stringify({ canTrade: true, canWithdraw: false, feeTier: 0, totalWalletBalance: '100', availableBalance: '100' }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/sapi/v1/account/apiRestrictions')) {
+        return new Response(
+          JSON.stringify({ ipRestrict: true, enableWithdrawals: true, enableFutures: true }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const withdrawCheck = await transferClient.verifyCredentialsAndPermissions();
+    expect(withdrawCheck.canWithdraw).toBe(true);
+    expect(withdrawCheck.failedPermission).toBe('enableWithdrawals');
+    expect(withdrawCheck.error).toContain('enableWithdrawals');
+
+    // Case 4: enableFutures=false on API key while enableWithdrawals=false -> precise enableFutures error (never says withdraw!)
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/fapi/v1/time')) return new Response(JSON.stringify({ serverTime: Date.now() }), { status: 200 });
+      if (url.includes('/fapi/v2/account')) {
+        return new Response(
+          JSON.stringify({ canTrade: true, canWithdraw: true, feeTier: 0, totalWalletBalance: '100', availableBalance: '100' }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/sapi/v1/account/apiRestrictions')) {
+        return new Response(
+          JSON.stringify({ ipRestrict: true, enableReading: true, enableWithdrawals: false, enableFutures: false }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const noFuturesCheck = await transferClient.verifyCredentialsAndPermissions();
+    expect(noFuturesCheck.canWithdraw).toBe(false);
+    expect(noFuturesCheck.canTrade).toBe(false);
+    expect(noFuturesCheck.failedPermission).toBe('enableFutures');
+    expect(noFuturesCheck.error).toContain('enableFutures');
+
+    // Case 5: apiRestrictions unavailable on mainnet -> fail closed with apiRestrictions diagnostic
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/fapi/v1/time')) return new Response(JSON.stringify({ serverTime: Date.now() }), { status: 200 });
+      if (url.includes('/fapi/v2/account')) {
+        return new Response(
+          JSON.stringify({ canTrade: true, canWithdraw: true, feeTier: 0, totalWalletBalance: '100', availableBalance: '100' }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/sapi/v1/account/apiRestrictions')) {
+        return new Response(JSON.stringify({ code: -2015, msg: 'Invalid API-key, IP, or permissions for action.' }), {
+          status: 401,
+        });
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const unavailableCheck = await transferClient.verifyCredentialsAndPermissions();
+    expect(unavailableCheck.valid).toBe(false);
+    expect(unavailableCheck.canWithdraw).toBe(false);
+    expect(unavailableCheck.failedPermission).toBe('apiRestrictions');
+    expect(unavailableCheck.error).toContain('apiRestrictions');
   });
 
   it('synchronizes Binance Futures diff depth stream using U/u/pu continuity and detects gaps', () => {

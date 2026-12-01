@@ -30,6 +30,7 @@ export async function POST(req: NextRequest) {
         {
           ok: false,
           error: verification.error ?? 'فشل التحقق من مفاتيح Binance.',
+          failedPermission: verification.failedPermission ?? null,
           verification,
         },
         { status: 400 }
@@ -41,7 +42,23 @@ export async function POST(req: NextRequest) {
         {
           ok: false,
           error:
-            'تم رفض المفتاح أمنياً: صلاحية السحب (Withdraw) مفعّلة! يرجى إنشاء مفتاح بصلاحيات Futures فقط بدون صلاحية السحب.',
+            verification.error ??
+            'تم رفض المفتاح أمنياً: صلاحية السحب (enableWithdrawals) مفعّلة على مفتاح API! يرجى تعطيل صلاحية السحب وإبقاء القراءة وFutures فقط.',
+          failedPermission: verification.failedPermission ?? 'enableWithdrawals',
+          verification,
+        },
+        { status: 403 }
+      );
+    }
+
+    if (!verification.canTrade) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            verification.error ??
+            'فشل التحقق من الصلاحيات: صلاحية التداول على العقود الآجلة (enableFutures / account.canTrade) غير مفعّلة.',
+          failedPermission: verification.failedPermission ?? 'enableFutures',
           verification,
         },
         { status: 403 }
@@ -134,6 +151,7 @@ export async function POST(req: NextRequest) {
         feeTier: verification.feeTier,
         totalWalletBalance: verification.totalWalletBalance,
         availableBalance: verification.availableBalance,
+        permissions: verification.permissions,
         timeOffsetMs: client.getTimeOffsetMs(),
       },
       savedToSupabase,

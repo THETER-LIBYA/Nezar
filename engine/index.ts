@@ -373,10 +373,14 @@ export class NizarQuantEngine {
         const perm = await this.restClient.verifyCredentialsAndPermissions();
         if (!perm.valid || perm.canWithdraw || !perm.canTrade) {
           this.state = 'ERROR';
-          this.lastError = perm.canWithdraw
-            ? 'SECURITY REFUSAL: API key has withdrawal permissions enabled.'
-            : perm.error ?? 'Binance API trading permission not enabled.';
-          logEvent('ERROR', 'engine', this.lastError);
+          this.lastError =
+            perm.error ??
+            (perm.canWithdraw
+              ? 'SECURITY REFUSAL: API key has withdrawal permission (enableWithdrawals) enabled.'
+              : 'Binance API trading permission not enabled.');
+          logEvent('ERROR', 'engine', this.lastError, {
+            failedPermission: perm.failedPermission ?? null,
+          });
           await dispatchNotification({
             eventType: 'BINANCE_ERROR',
             severity: 'ERROR',

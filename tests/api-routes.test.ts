@@ -97,7 +97,8 @@ describe('Next.js App Router API Route Security & Validation', () => {
     const withdrawResp = await verifyBinance(withdrawReq);
     expect(withdrawResp.status).toBe(403);
 
-    // Valid Futures-only key
+    // Valid Futures-only key even when /fapi/v2/account returns account.canWithdraw: true (account standing),
+    // with Enable Reading=true, Enable Futures=true, Enable Withdrawals=false, UniversalTransfer=false, Spot=false, Margin=false
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes('/fapi/v1/time')) {
@@ -107,7 +108,7 @@ describe('Next.js App Router API Route Security & Validation', () => {
         return new Response(
           JSON.stringify({
             canTrade: true,
-            canWithdraw: false,
+            canWithdraw: true, // Normal Futures account standing — must NOT fail API key withdrawal check!
             feeTier: 0,
             totalWalletBalance: '500.25',
             availableBalance: '450.00',
@@ -120,9 +121,19 @@ describe('Next.js App Router API Route Security & Validation', () => {
         );
       }
       if (url.includes('/sapi/v1/account/apiRestrictions')) {
-        return new Response(JSON.stringify({ ipRestrict: true, enableWithdrawals: false, enableFutures: true }), {
-          status: 200,
-        });
+        return new Response(
+          JSON.stringify({
+            ipRestrict: true,
+            enableReading: true,
+            enableWithdrawals: false,
+            enableFutures: true,
+            enableInternalTransfer: false,
+            permitsUniversalTransfer: false,
+            enableSpotAndMarginTrading: false,
+            enableMargin: false,
+          }),
+          { status: 200 }
+        );
       }
       return new Response(JSON.stringify({ ip: '35.190.10.2' }), { status: 200 });
     }) as typeof fetch;
@@ -140,8 +151,69 @@ describe('Next.js App Router API Route Security & Validation', () => {
     const validBody = await validResp.json();
     expect(validBody.ok).toBe(true);
     expect(validBody.maskedKey).toBe('AbCd****WxYz');
+    expect(validBody.verification.canWithdraw).toBe(false);
+    expect(validBody.verification.canTrade).toBe(true);
+    expect(validBody.verification.permissions.enableFutures).toBe(true);
+    expect(validBody.verification.permissions.enableWithdrawals).toBe(false);
+    expect(validBody.verification.permissions.accountCanWithdraw).toBe(true);
     expect(validBody.verification.ipRestricted).toBe(true);
     expect(validBody.verification.serverEgressIp).toBe('35.190.10.2');
+    expect(JSON.stringify(validBody)).not.toContain('SecretKeyValue1234567890ABCD');
+
+    // Read-only key (enableFutures=false, enableWithdrawals=false) -> 403 diagnosing enableFutures specifically
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/fapi/v1/time')) return new Response(JSON.stringify({ serverTime: Date.now() }), { status: 200 });
+      if (url.includes('/fapi/v2/account')) {
+        return new Response(
+          JSON.stringify({ canTrade: true, canWithdraw: true, feeTier: 0, totalWalletBalance: '100', availableBalance: '100' }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/sapi/v1/account/apiRestrictions')) {
+        return new Response(
+          JSON.stringify({ ipRestrict: true, enableReading: true, enableWithdrawals: false, enableFutures: false }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ ip: '35.190.10.2' }), { status: 200 });
+    }) as typeof fetch;
+
+    const noFuturesResp = await verifyBinance(
+      new NextRequest('http://localhost/api/binance/verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          apiKey: 'AbCdEfGhIjKlMnOpQrStUvWxYz',
+          apiSecret: 'SecretKeyValue1234567890ABCD',
+          saveEncrypted: false,
+        }),
+      })
+    );
+    expect(noFuturesResp.status).toBe(403);
+    const noFuturesBody = await noFuturesResp.json();
+    expect(noFuturesBody.ok).toBe(false);
+    expect(noFuturesBody.failedPermission).toBe('enableFutures');
+    expect(noFuturesBody.error).toContain('enableFutures');
+    expect(JSON.stringify(noFuturesBody)).not.toContain('SecretKeyValue1234567890ABCD');
+
+    // Restore Futures-enabled mock before saveEncrypted test
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/fapi/v1/time')) return new Response(JSON.stringify({ serverTime: Date.now() }), { status: 200 });
+      if (url.includes('/fapi/v2/account')) {
+        return new Response(
+          JSON.stringify({ canTrade: true, canWithdraw: true, feeTier: 0, totalWalletBalance: '500.25', availableBalance: '450.00' }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/sapi/v1/account/apiRestrictions')) {
+        return new Response(
+          JSON.stringify({ ipRestrict: true, enableReading: true, enableWithdrawals: false, enableFutures: true }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ ip: '35.190.10.2' }), { status: 200 });
+    }) as typeof fetch;
 
     // Test saveEncrypted=true -> encrypts with AES-256-GCM, stores in exchange_connections, and notifies ENGINE_URL
     process.env.ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';

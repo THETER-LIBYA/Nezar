@@ -35,9 +35,12 @@ export async function POST(req: NextRequest) {
         return NextResponse.json(
           {
             ok: false,
-            error: perm.canWithdraw
-              ? 'مرفوض أمنياً: صلاحية السحب مفعّلة على المفتاح.'
-              : perm.error ?? 'صلاحية التداول على Binance Futures غير مفعّلة.',
+            error:
+              perm.error ??
+              (perm.canWithdraw
+                ? 'مرفوض أمنياً: صلاحية السحب (enableWithdrawals) مفعّلة على المفتاح.'
+                : 'صلاحية التداول على Binance Futures غير مفعّلة.'),
+            failedPermission: perm.failedPermission ?? null,
           },
           { status: 403 }
         );
