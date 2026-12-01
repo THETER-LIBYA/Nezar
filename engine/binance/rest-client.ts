@@ -714,7 +714,7 @@ export class BinanceFuturesRestClient {
     }));
   }
 
-  public async getUserTrades(symbol: string, limit = 50): Promise<
+  public async getUserTrades(symbol: string, limit = 50, startTime?: number): Promise<
     Array<{
       id: number;
       orderId: number;
@@ -745,7 +745,7 @@ export class BinanceFuturesRestClient {
         maker: boolean;
         time: number;
       }>
-    >('GET', '/fapi/v1/userTrades', { symbol, limit });
+    >('GET', '/fapi/v1/userTrades', { symbol, limit, startTime });
 
     return raw.map((t) => ({
       id: t.id,

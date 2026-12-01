@@ -12,7 +12,21 @@ interface StatsMlViewProps {
 
 export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
   const [training, setTraining] = useState(false);
+  const [backtesting, setBacktesting] = useState(false);
   const [trainResult, setTrainResult] = useState<string | null>(null);
+  const [backtestReport, setBacktestReport] = useState<{
+    symbol: string;
+    candles1mCount: number;
+    trades: number;
+    winRate: number;
+    profitFactor: number;
+    netPnlUsdt: number;
+    maxDrawdownPct: number;
+    earlyExitsCount: number;
+    profitProtectionsCount: number;
+    baselinePf: number;
+    baselineNetPnl: number;
+  } | null>(null);
   const [rollingBack, setRollingBack] = useState<string | null>(null);
 
   const trades = React.useMemo(() => data.tradeHistory ?? [], [data.tradeHistory]);
@@ -69,6 +83,67 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
     }
   };
 
+  const handlePaperReplay = async () => {
+    setBacktesting(true);
+    setTrainResult(null);
+    try {
+      const targetSym = data.topCandidates?.[0]?.symbol ?? 'BTCUSDT';
+      const resp = await fetch('/api/ml', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'PAPER_REPLAY_BACKTEST',
+          symbols: [targetSym],
+          bars1m: 1000,
+        }),
+      });
+      const json = (await resp.json()) as {
+        ok: boolean;
+        symbol?: string;
+        candles1mCount?: number;
+        error?: string;
+        replayReport?: {
+          oosBacktestWithIntel: {
+            totalTrades: number;
+            winRate: number;
+            profitFactor: number;
+            netPnlUsdt: number;
+            maxDrawdownPct: number;
+            earlyExitsCount: number;
+            profitProtectionsCount: number;
+          };
+          oosBacktestBaselineStatic: {
+            profitFactor: number;
+            netPnlUsdt: number;
+          };
+        };
+      };
+      if (!json.ok || !json.replayReport) {
+        setTrainResult(`فشل الاختبار التاريخي: ${json.error ?? 'بيانات غير كافية'}`);
+      } else {
+        const intelRes = json.replayReport.oosBacktestWithIntel;
+        const baseRes = json.replayReport.oosBacktestBaselineStatic;
+        setBacktestReport({
+          symbol: json.symbol ?? targetSym,
+          candles1mCount: json.candles1mCount ?? 0,
+          trades: intelRes.totalTrades,
+          winRate: intelRes.winRate,
+          profitFactor: intelRes.profitFactor,
+          netPnlUsdt: intelRes.netPnlUsdt,
+          maxDrawdownPct: intelRes.maxDrawdownPct,
+          earlyExitsCount: intelRes.earlyExitsCount,
+          profitProtectionsCount: intelRes.profitProtectionsCount,
+          baselinePf: baseRes.profitFactor,
+          baselineNetPnl: baseRes.netPnlUsdt,
+        });
+      }
+    } catch (err) {
+      setTrainResult(err instanceof Error ? err.message : 'خطأ في الاتصال');
+    } finally {
+      setBacktesting(false);
+    }
+  };
+
   const handleRollback = async (version: string) => {
     setRollingBack(version);
     try {
@@ -82,6 +157,14 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
       setRollingBack(null);
     }
   };
+
+  const latestSegmentMetrics = data.mlTrainingRuns?.[0]?.segment_metrics as
+    | {
+        byDirection?: Record<string, { rocAuc?: number; oosProfitFactor?: number; count?: number }>;
+        byStrategy?: Record<string, { rocAuc?: number; oosProfitFactor?: number; count?: number }>;
+        baseline?: { rocAuc?: number; oosProfitFactor?: number };
+      }
+    | undefined;
 
   return (
     <div className="space-y-4 pb-6">
@@ -129,7 +212,7 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
 
       {/* Machine Learning Pipeline & Calibration Card */}
       <div className="glass-card-cyan rounded-2xl p-4 space-y-3">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Brain className="w-5 h-5 text-cyan-400" />
             <div>
@@ -140,20 +223,64 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
             </div>
           </div>
 
-          <button
-            type="button"
-            disabled={training}
-            onClick={handleTrainModel}
-            className="flex items-center gap-1.5 rounded-xl bg-cyan-500/20 border border-cyan-400/40 px-3 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-50 min-h-[40px]"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${training ? 'animate-spin' : ''}`} />
-            <span>{training ? 'جاري التدريب...' : 'تدريب Walk-Forward'}</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={backtesting}
+              onClick={handlePaperReplay}
+              className="flex items-center gap-1.5 rounded-xl bg-emerald-500/20 border border-emerald-400/40 px-3 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-50 min-h-[40px]"
+            >
+              <Activity className={`w-3.5 h-3.5 ${backtesting ? 'animate-spin' : ''}`} />
+              <span>{backtesting ? 'اختبار تاريخي...' : 'Paper Replay OOS'}</span>
+            </button>
+            <button
+              type="button"
+              disabled={training}
+              onClick={handleTrainModel}
+              className="flex items-center gap-1.5 rounded-xl bg-cyan-500/20 border border-cyan-400/40 px-3 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-50 min-h-[40px]"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${training ? 'animate-spin' : ''}`} />
+              <span>{training ? 'جاري التدريب...' : 'تدريب Walk-Forward'}</span>
+            </button>
+          </div>
         </div>
 
         {trainResult && (
           <div className="rounded-xl bg-emerald-950/50 border border-emerald-500/30 p-2.5 text-xs text-emerald-200">
             {trainResult}
+          </div>
+        )}
+
+        {backtestReport && (
+          <div className="rounded-xl bg-slate-900/80 border border-emerald-400/30 p-3 text-xs space-y-2">
+            <div className="flex items-center justify-between font-bold text-emerald-300">
+              <span>نتائج Paper Replay التاريخي ({backtestReport.symbol})</span>
+              <span dir="ltr">{backtestReport.candles1mCount} 1m bars</span>
+            </div>
+            <div className="grid grid-cols-3 gap-2 text-center tabular-nums">
+              <div className="rounded bg-slate-950/70 p-2">
+                <div className="text-[10px] text-slate-400">الصفقات / النجاح</div>
+                <div className="font-bold text-white">
+                  {backtestReport.trades} · {(backtestReport.winRate * 100).toFixed(1)}%
+                </div>
+              </div>
+              <div className="rounded bg-slate-950/70 p-2">
+                <div className="text-[10px] text-slate-400">PF (الذكي vs الثابت)</div>
+                <div dir="ltr" className="font-bold text-cyan-300">
+                  {backtestReport.profitFactor.toFixed(2)} vs {backtestReport.baselinePf.toFixed(2)}
+                </div>
+              </div>
+              <div className="rounded bg-slate-950/70 p-2">
+                <div className="text-[10px] text-slate-400">صافي العائد / DD</div>
+                <div dir="ltr" className="font-bold text-emerald-300">
+                  {backtestReport.netPnlUsdt >= 0 ? '+' : ''}
+                  {backtestReport.netPnlUsdt.toFixed(2)} ({backtestReport.maxDrawdownPct}%)
+                </div>
+              </div>
+            </div>
+            <div className="text-[11px] text-slate-400">
+              خروج مبكر: {backtestReport.earlyExitsCount} · حماية أرباح ديناميكية: {backtestReport.profitProtectionsCount}
+            </div>
           </div>
         )}
 
@@ -196,6 +323,23 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
                 </div>
               </div>
             </div>
+
+            {latestSegmentMetrics?.byDirection && latestSegmentMetrics?.byStrategy && (
+              <div className="grid grid-cols-2 gap-2 text-[11px]">
+                <div className="rounded-lg bg-slate-900/60 border border-slate-800 p-2">
+                  <div className="text-slate-400">LONG vs SHORT (OOS AUC)</div>
+                  <div dir="ltr" className="font-mono text-white mt-0.5">
+                    L: {Number(latestSegmentMetrics.byDirection.LONG?.rocAuc ?? 0).toFixed(2)} ({latestSegmentMetrics.byDirection.LONG?.count ?? 0}) · S: {Number(latestSegmentMetrics.byDirection.SHORT?.rocAuc ?? 0).toFixed(2)} ({latestSegmentMetrics.byDirection.SHORT?.count ?? 0})
+                  </div>
+                </div>
+                <div className="rounded-lg bg-slate-900/60 border border-slate-800 p-2">
+                  <div className="text-slate-400">Baseline PF vs Momentum/Rev</div>
+                  <div dir="ltr" className="font-mono text-cyan-300 mt-0.5">
+                    Base: {Number(latestSegmentMetrics.baseline?.oosProfitFactor ?? 0).toFixed(2)} · Mom: {Number(latestSegmentMetrics.byStrategy.MOMENTUM_HARVEST?.oosProfitFactor ?? 0).toFixed(2)}
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         ) : (
           <div className="rounded-xl bg-slate-900/60 border border-slate-800 p-3 text-xs text-slate-300">

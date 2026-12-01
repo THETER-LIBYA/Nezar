@@ -54,8 +54,10 @@ export function DashboardHome({
 }: DashboardHomeProps) {
   const { account, settings, openPositions, bestOpportunity, tradeHistory } = data;
   const isAccountConnected = account.connected;
+  const isReady = data.engineState === 'READY' || Boolean(data.readiness?.isReadyToTrade);
   const isTradingActive = settings.tradingEnabled && !settings.emergencyStop && data.engineState === 'TRADING';
-  const isScanning = data.binancePublicConnected || data.engineOnline;
+  const isScanning =
+    data.engineState === 'SCANNING' || isReady || isTradingActive || data.binancePublicConnected || data.engineOnline;
 
   const netPnl = isAccountConnected
     ? account.sessionRealizedPnl + account.totalUnrealizedProfit
@@ -99,15 +101,19 @@ export function DashboardHome({
       ? 'بانتظار الربط'
       : isTradingActive
         ? 'يعمل الآن'
-        : 'جاهز للعمل';
+        : isReady
+          ? 'جاهز للتداول'
+          : 'فحص السوق';
 
   const engineSubline = settings.emergencyStop
     ? 'تم إيقاف التنفيذ لحماية الحساب'
     : !isAccountConnected
-      ? 'اربط مفاتيح Binance من الإعدادات'
+      ? 'فحص السوق مستمر — اربط مفاتيح Binance'
       : isTradingActive
-        ? 'مراقبة السيولة وتنفيذ الفرص...'
-        : 'البحث عن أفضل الفرص...';
+        ? 'مراقبة السيولة وإدارة الصفقات...'
+        : isReady
+          ? 'البيانات والحساب والـ ML جاهزة للتداول'
+          : data.readiness?.blockingReasons?.[0] ?? 'فحص السوق وتجهيز الشروط...';
 
   const oppSymbolDisplay = bestOpportunity
     ? bestOpportunity.symbol.replace('USDT', '/USDT')

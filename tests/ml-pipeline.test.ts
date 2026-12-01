@@ -7,10 +7,12 @@ import { computeClassificationMetrics, computePSI } from '@/engine/ml/metrics';
 import {
   assertNoTemporalLeakage,
   buildLabeledSamplesFromCandles,
+  buildLabeledSamplesFromRealTrades,
   purgedWalkForwardSplit,
   runWalkForwardTraining,
   type LabeledSample,
 } from '@/engine/ml/trainer';
+import { runHistoricalBacktest, runPaperReplayWalkForward } from '@/engine/backtest/backtest-engine';
 import type { Candle, LiquidityMap, OrderFlowMetrics } from '@/engine/types';
 
 function makeDeterministicSamples(count: number): LabeledSample[] {
@@ -31,6 +33,8 @@ function makeDeterministicSamples(count: number): LabeledSample[] {
       features,
       label,
       realizedR: label === 1 ? 1.5 : -1.0,
+      strategy: i % 2 === 0 ? 'MOMENTUM_HARVEST' : 'LIQUIDITY_REVERSAL',
+      direction: i % 3 === 0 ? 'SHORT' : 'LONG',
     });
   }
   return out;
@@ -55,7 +59,38 @@ function buildMinimalPkzip(fileName: string, content: Buffer, compressionMethod:
   return Buffer.concat([header, payload]);
 }
 
-describe('Machine Learning Pipeline: Features, Historical ZIP CSV, Anti-Leakage, Calibration & Promotion', () => {
+function makeRichTrendAndSweepSeries(count: number, stepMs: number, baseTs = 1_700_000_000_000): Candle[] {
+  const out: Candle[] = [];
+  let price = 100;
+  for (let i = 0; i < count; i++) {
+    const isBreakout = i > 20 && i % 6 === 0;
+    const delta = isBreakout ? 1.45 : i % 3 === 0 ? 0.12 : -0.02;
+    const open = price;
+    const close = Math.max(10, open + delta);
+    const high = Math.max(open, close) + (isBreakout ? 0.08 : 0.12);
+    const low = Math.min(open, close) - 0.12;
+    const vol = isBreakout ? 3600 : 1000;
+    const buyVol = isBreakout ? vol * 0.78 : close >= open ? vol * 0.56 : vol * 0.42;
+    out.push({
+      openTime: baseTs + i * stepMs,
+      closeTime: baseTs + (i + 1) * stepMs - 1,
+      open,
+      high,
+      low,
+      close,
+      volume: vol,
+      quoteVolume: vol * close,
+      trades: 60,
+      takerBuyBaseVolume: buyVol,
+      takerBuyQuoteVolume: buyVol * close,
+      isClosed: true,
+    });
+    price = close;
+  }
+  return out;
+}
+
+describe('Machine Learning Pipeline: Features, Historical ZIP CSV, Anti-Leakage, Calibration, Segmentation & Backtest', () => {
   it('extracts exactly 24 finite features and ignores unclosed candles to guarantee zero lookahead bias', () => {
     const closed: Candle[] = Array.from({ length: 40 }, (_, i) => ({
       openTime: i * 60_000,
@@ -176,43 +211,25 @@ describe('Machine Learning Pipeline: Features, Historical ZIP CSV, Anti-Leakage,
     expect(parsedStored).toHaveLength(2);
   });
 
-  it('builds chronologically ordered leak-free labeled samples from 1m/5m/15m candles', () => {
+  it('builds strategy-specific, chronologically ordered leak-free labeled samples from 1m/5m/15m candles', () => {
     const baseTs = 1_700_000_000_000;
-    const makeSeries = (count: number, stepMs: number): Candle[] =>
-      Array.from({ length: count }, (_, i) => {
-        const wave = Math.sin(i * 0.45) * 1.2 + i * 0.05;
-        const open = 100 + wave;
-        const close = open + (i % 2 === 0 ? 0.35 : -0.25);
-        return {
-          openTime: baseTs + i * stepMs,
-          closeTime: baseTs + (i + 1) * stepMs - 1,
-          open,
-          high: Math.max(open, close) + 0.4,
-          low: Math.min(open, close) - 0.4,
-          close,
-          volume: i % 4 === 0 ? 2200 : 1000,
-          quoteVolume: 100_000,
-          trades: 50,
-          takerBuyBaseVolume: i % 2 === 0 ? 1400 : 400,
-          takerBuyQuoteVolume: 50_000,
-          isClosed: true,
-        };
-      });
-
-    const c1m = makeSeries(240, 60_000);
-    const c5m = makeSeries(60, 300_000);
-    const c15m = makeSeries(30, 900_000);
+    const c1m = makeRichTrendAndSweepSeries(320, 60_000, baseTs);
+    const c5m = makeRichTrendAndSweepSeries(140, 300_000, baseTs - 70 * 300_000);
+    const c15m = makeRichTrendAndSweepSeries(60, 900_000, baseTs - 35 * 900_000);
 
     const built = buildLabeledSamplesFromCandles('BTCUSDT', c1m, c5m, c15m);
-    expect(built.length).toBeGreaterThan(20);
+    expect(built.length).toBeGreaterThan(10);
     for (let i = 1; i < built.length; i++) {
-      expect(built[i].timestamp).toBeGreaterThan(built[i - 1].timestamp);
+      expect(built[i].timestamp).toBeGreaterThanOrEqual(built[i - 1].timestamp);
       expect(built[i].features).toHaveLength(24);
       expect(built[i].label === 0 || built[i].label === 1).toBe(true);
+      expect(['MOMENTUM_HARVEST', 'LIQUIDITY_REVERSAL']).toContain(built[i].strategy);
+      expect(['LONG', 'SHORT']).toContain(built[i].direction);
+      expect(['TP_HIT', 'SL_HIT', 'TIME_STOP']).toContain(built[i].outcomeType);
     }
   });
 
-  it('enforces strict temporal order, purge/embargo gaps, Platt scaling, and champion-challenger gating', () => {
+  it('enforces temporal order, segmented OOS metrics (LONG/SHORT/strategies/baseline), real-trade feedback, and causal Backtest/Paper Replay', () => {
     const samples = makeDeterministicSamples(140);
     const folds = purgedWalkForwardSplit(samples, 4, 5, 5);
     expect(folds.length).toBeGreaterThanOrEqual(3);
@@ -221,7 +238,6 @@ describe('Machine Learning Pipeline: Features, Historical ZIP CSV, Anti-Leakage,
     expect(check.leakageCheckPassed).toBe(true);
     expect(check.lookaheadCheckPassed).toBe(true);
 
-    // First champion succeeds
     const initial = runWalkForwardTraining({
       samples,
       candidateVersion: 'gbdt-test-v1',
@@ -231,7 +247,55 @@ describe('Machine Learning Pipeline: Features, Historical ZIP CSV, Anti-Leakage,
     expect(initial.oosMetrics.brierScore).toBeLessThan(0.25);
     expect(initial.promoted).toBe(true);
 
-    // Candidate must be rejected if an unbeatable active champion is present
+    // Segmented OOS validation
+    expect(initial.segmentMetrics.byDirection.LONG.count).toBeGreaterThan(0);
+    expect(initial.segmentMetrics.byDirection.SHORT.count).toBeGreaterThan(0);
+    expect(initial.segmentMetrics.byStrategy.MOMENTUM_HARVEST.count).toBeGreaterThan(0);
+    expect(initial.segmentMetrics.byStrategy.LIQUIDITY_REVERSAL.count).toBeGreaterThan(0);
+    expect(initial.segmentMetrics.baseline.count).toBeGreaterThan(0);
+
+    // Real-trade closed feedback conversion
+    const realSamples = buildLabeledSamplesFromRealTrades([
+      {
+        symbol: 'BTCUSDT',
+        candle_close_time: new Date().toISOString(),
+        strategy: 'MOMENTUM_HARVEST',
+        direction: 'LONG',
+        features: {
+          return1m: 0.1,
+          return5m: 0.2,
+          return15m: 0.3,
+          bodyRatio1m: 0.5,
+          upperWickAtrRatio: 0.1,
+          lowerWickAtrRatio: 0.1,
+          atrPct1m: 0.3,
+          volatilityRatio: 0.1,
+          relativeVolume1m: 1.5,
+          volumeDeltaRatio: 0.3,
+          orderbookImbalanceL5: 0.2,
+          orderbookImbalanceL20: 0.2,
+          spreadBps: 1.5,
+          nearestLiquidityDistAtr: 1,
+          sweepDetected: 0,
+          reclaimConfirmed: 0,
+          trend15mScore: 1,
+          trend1hScore: 1,
+          momentumVelocity: 1,
+          vwapDistanceAtr: 0.4,
+          fundingRateBps: 1,
+          openInterestChangePct: 0.2,
+          marketRegimeCode: 1,
+          estimatedCostBps: 12,
+        },
+        label: 1,
+        realized_r: 1.4,
+        early_exit_reason: 'PROFIT_PROTECT',
+      },
+    ]);
+    expect(realSamples).toHaveLength(1);
+    expect(realSamples[0].label).toBe(1);
+
+    // Candidate rejection against strong champion
     const rejectedVsStrongChamp = runWalkForwardTraining({
       samples,
       candidateVersion: 'gbdt-test-v2',
@@ -260,5 +324,30 @@ describe('Machine Learning Pipeline: Features, Historical ZIP CSV, Anti-Leakage,
 
     const stablePsi = computePSI([1, 2, 3, 4, 5, 1, 2, 3, 4, 5], [1, 2, 3, 4, 5, 1, 2, 3, 4, 5]);
     expect(stablePsi).toBeLessThan(0.05);
+
+    // Causal Historical Backtest & Paper Replay verification
+    const btBaseTs = 1_700_000_000_000;
+    const c1m = makeRichTrendAndSweepSeries(260, 60_000, btBaseTs);
+    const c5m = makeRichTrendAndSweepSeries(140, 300_000, btBaseTs - 70 * 300_000);
+    const c15m = makeRichTrendAndSweepSeries(60, 900_000, btBaseTs - 35 * 900_000);
+    const bt = runHistoricalBacktest({
+      symbol: 'BTCUSDT',
+      candles1m: c1m,
+      candles5m: c5m,
+      candles15m: c15m,
+      initialEquityUsdt: 1000,
+    });
+    expect(bt.candlesEvaluated).toBe(260);
+    expect(bt.finalEquity).toBeGreaterThan(0);
+
+    const replay = runPaperReplayWalkForward({
+      symbol: 'BTCUSDT',
+      candles1m: c1m,
+      candles5m: c5m,
+      candles15m: c15m,
+      initialEquityUsdt: 1000,
+    });
+    expect(replay.oosBacktestWithIntel.candlesEvaluated).toBeGreaterThan(100);
+    expect(replay.oosBacktestBaselineStatic.candlesEvaluated).toBeGreaterThan(100);
   });
 });

@@ -77,6 +77,8 @@ export async function POST(req: NextRequest) {
     const engineUrl = process.env.ENGINE_URL?.trim();
     const engineApiKey = process.env.ENGINE_API_KEY?.trim();
     let engineForwarded = false;
+    let engineState: string | undefined;
+    let engineReadiness: unknown;
 
     if (engineUrl) {
       try {
@@ -89,7 +91,27 @@ export async function POST(req: NextRequest) {
           body: JSON.stringify({ action }),
           signal: AbortSignal.timeout(5000),
         });
+        const engineJson = (await resp.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          state?: string;
+          readiness?: unknown;
+        };
         engineForwarded = resp.ok;
+        engineState = engineJson.state;
+        engineReadiness = engineJson.readiness;
+
+        if (action === 'START_TRADING' && !resp.ok) {
+          return NextResponse.json(
+            {
+              ok: false,
+              error: engineJson.error ?? 'المحرك الخلفي غير جاهز للتداول الحقيقي بعد.',
+              state: engineState,
+              readiness: engineReadiness,
+            },
+            { status: resp.status || 409 }
+          );
+        }
       } catch {
         engineForwarded = false;
       }
@@ -144,6 +166,8 @@ export async function POST(req: NextRequest) {
       ok: true,
       action,
       engineForwarded,
+      state: engineState,
+      readiness: engineReadiness,
       emergencyClosedCount,
       tradingEnabled: action === 'START_TRADING',
       emergencyStop: action === 'EMERGENCY_STOP',

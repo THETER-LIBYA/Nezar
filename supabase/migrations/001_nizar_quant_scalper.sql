@@ -115,7 +115,7 @@ FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 CREATE TABLE IF NOT EXISTS public.engine_status (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   instance_id TEXT NOT NULL UNIQUE,
-  state TEXT NOT NULL DEFAULT 'STOPPED' CHECK (state IN ('STOPPED', 'INITIALIZING', 'SCANNING', 'TRADING', 'PAUSED_RISK', 'ERROR', 'EMERGENCY_STOP')),
+  state TEXT NOT NULL DEFAULT 'STOPPED' CHECK (state IN ('STOPPED', 'INITIALIZING', 'SCANNING', 'READY', 'TRADING', 'PAUSED_RISK', 'ERROR', 'EMERGENCY_STOP')),
   binance_rest_connected BOOLEAN NOT NULL DEFAULT FALSE,
   binance_ws_connected BOOLEAN NOT NULL DEFAULT FALSE,
   user_stream_connected BOOLEAN NOT NULL DEFAULT FALSE,
@@ -127,6 +127,8 @@ CREATE TABLE IF NOT EXISTS public.engine_status (
   memory_rss_mb NUMERIC(10, 2) NOT NULL DEFAULT 0,
   cpu_load_pct NUMERIC(6, 2) NOT NULL DEFAULT 0,
   active_model_version TEXT,
+  readiness_checks JSONB NOT NULL DEFAULT '{}'::jsonb,
+  position_intel_updated_at TIMESTAMPTZ,
   last_reconciled_at TIMESTAMPTZ,
   last_error TEXT,
   heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -241,6 +243,11 @@ CREATE TABLE IF NOT EXISTS public.positions (
   take_profit_1_price NUMERIC(24, 10),
   take_profit_2_price NUMERIC(24, 10),
   tp1_filled BOOLEAN NOT NULL DEFAULT FALSE,
+  peak_gross_pnl NUMERIC(24, 8) NOT NULL DEFAULT 0,
+  peak_net_pnl NUMERIC(24, 8) NOT NULL DEFAULT 0,
+  trailing_floor_net_pnl NUMERIC(24, 8),
+  reversal_probability NUMERIC(6, 5),
+  reversal_risk_level TEXT,
   status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'PARTIAL_TP', 'CLOSING', 'CLOSED')),
   opened_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   closed_at TIMESTAMPTZ,
@@ -335,6 +342,11 @@ CREATE TABLE IF NOT EXISTS public.trade_history (
   market_regime TEXT,
   ml_predicted_prob NUMERIC(6, 5),
   model_version TEXT,
+  peak_net_pnl NUMERIC(24, 8),
+  protected_pnl NUMERIC(24, 8),
+  left_on_table_pnl NUMERIC(24, 8),
+  early_exit_triggered BOOLEAN NOT NULL DEFAULT FALSE,
+  actual_slippage_bps NUMERIC(10, 4),
   outcome TEXT NOT NULL CHECK (outcome IN ('WIN', 'LOSS', 'BREAKEVEN')),
   opened_at TIMESTAMPTZ NOT NULL,
   closed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -401,6 +413,7 @@ CREATE TABLE IF NOT EXISTS public.strategy_metrics (
 -- ------------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS public.ml_features (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  signal_id UUID REFERENCES public.signals(id) ON DELETE SET NULL,
   symbol TEXT NOT NULL,
   candle_close_time TIMESTAMPTZ NOT NULL,
   strategy TEXT NOT NULL,
@@ -408,6 +421,9 @@ CREATE TABLE IF NOT EXISTS public.ml_features (
   features JSONB NOT NULL,
   label INTEGER CHECK (label IN (0, 1)),
   realized_r NUMERIC(8, 4),
+  early_exit_reason TEXT,
+  protected_pnl NUMERIC(24, 8),
+  left_on_table_pnl NUMERIC(24, 8),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (symbol, candle_close_time, strategy, direction)
 );
@@ -468,6 +484,7 @@ CREATE TABLE IF NOT EXISTS public.ml_training_runs (
   purge_bars INTEGER NOT NULL DEFAULT 5,
   embargo_bars INTEGER NOT NULL DEFAULT 5,
   metrics JSONB NOT NULL,
+  segment_metrics JSONB NOT NULL DEFAULT '{}'::jsonb,
   promoted BOOLEAN NOT NULL DEFAULT FALSE,
   decision_reason TEXT NOT NULL,
   started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -525,7 +542,57 @@ CREATE TABLE IF NOT EXISTS public.system_logs (
 CREATE INDEX IF NOT EXISTS idx_system_logs_created ON public.system_logs (created_at DESC);
 
 -- ------------------------------------------------------------------------------
--- Retention & Cleanup Policy (Deletes ephemeral snapshots/logs older than 7d)
+-- 22. position_management_events (Adaptive Position Intelligence & Profit Protect)
+-- ------------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.position_management_events (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  symbol TEXT NOT NULL,
+  action TEXT NOT NULL CHECK (action IN ('HOLD', 'TIGHTEN_SL', 'PARTIAL_EXIT', 'FULL_EXIT', 'PROFIT_PROTECT')),
+  risk_level TEXT NOT NULL CHECK (risk_level IN ('LOW', 'MEDIUM', 'HIGH', 'CRITICAL')),
+  reversal_probability NUMERIC(6, 5) NOT NULL,
+  gross_unrealized_pnl NUMERIC(24, 8) NOT NULL,
+  net_unrealized_pnl NUMERIC(24, 8) NOT NULL,
+  peak_net_pnl NUMERIC(24, 8) NOT NULL DEFAULT 0,
+  trailing_floor_net_pnl NUMERIC(24, 8),
+  close_cost_bps NUMERIC(10, 4) NOT NULL DEFAULT 0,
+  reversal_signals JSONB NOT NULL DEFAULT '[]'::jsonb,
+  reason TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_pos_mgmt_events_created ON public.position_management_events (symbol, created_at DESC);
+
+-- ------------------------------------------------------------------------------
+-- Idempotent Upgrade Patch for Existing Installations
+-- ------------------------------------------------------------------------------
+ALTER TABLE public.engine_status DROP CONSTRAINT IF EXISTS engine_status_state_check;
+ALTER TABLE public.engine_status ADD CONSTRAINT engine_status_state_check
+  CHECK (state IN ('STOPPED', 'INITIALIZING', 'SCANNING', 'READY', 'TRADING', 'PAUSED_RISK', 'ERROR', 'EMERGENCY_STOP'));
+ALTER TABLE public.engine_status ADD COLUMN IF NOT EXISTS readiness_checks JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE public.engine_status ADD COLUMN IF NOT EXISTS position_intel_updated_at TIMESTAMPTZ;
+
+ALTER TABLE public.positions ADD COLUMN IF NOT EXISTS peak_gross_pnl NUMERIC(24, 8) NOT NULL DEFAULT 0;
+ALTER TABLE public.positions ADD COLUMN IF NOT EXISTS peak_net_pnl NUMERIC(24, 8) NOT NULL DEFAULT 0;
+ALTER TABLE public.positions ADD COLUMN IF NOT EXISTS trailing_floor_net_pnl NUMERIC(24, 8);
+ALTER TABLE public.positions ADD COLUMN IF NOT EXISTS reversal_probability NUMERIC(6, 5);
+ALTER TABLE public.positions ADD COLUMN IF NOT EXISTS reversal_risk_level TEXT;
+
+ALTER TABLE public.trade_history ADD COLUMN IF NOT EXISTS peak_net_pnl NUMERIC(24, 8);
+ALTER TABLE public.trade_history ADD COLUMN IF NOT EXISTS protected_pnl NUMERIC(24, 8);
+ALTER TABLE public.trade_history ADD COLUMN IF NOT EXISTS left_on_table_pnl NUMERIC(24, 8);
+ALTER TABLE public.trade_history ADD COLUMN IF NOT EXISTS early_exit_triggered BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.trade_history ADD COLUMN IF NOT EXISTS actual_slippage_bps NUMERIC(10, 4);
+
+ALTER TABLE public.ml_features ADD COLUMN IF NOT EXISTS signal_id UUID REFERENCES public.signals(id) ON DELETE SET NULL;
+ALTER TABLE public.ml_features ADD COLUMN IF NOT EXISTS early_exit_reason TEXT;
+ALTER TABLE public.ml_features ADD COLUMN IF NOT EXISTS protected_pnl NUMERIC(24, 8);
+ALTER TABLE public.ml_features ADD COLUMN IF NOT EXISTS left_on_table_pnl NUMERIC(24, 8);
+CREATE INDEX IF NOT EXISTS idx_ml_features_signal_id ON public.ml_features (signal_id);
+
+ALTER TABLE public.ml_training_runs ADD COLUMN IF NOT EXISTS segment_metrics JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+-- ------------------------------------------------------------------------------
+-- Retention & Cleanup Policy (Deletes ephemeral snapshots/logs older than 7-14d)
 -- Keeps permanent trades, fills, models, datasets, and risk audits intact!
 -- ------------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.cleanup_ephemeral_market_data()
@@ -543,6 +610,10 @@ BEGIN
   deleted_count := deleted_count + step_count;
 
   DELETE FROM public.liquidity_levels WHERE valid_from < NOW() - INTERVAL '7 days';
+  GET DIAGNOSTICS step_count = ROW_COUNT;
+  deleted_count := deleted_count + step_count;
+
+  DELETE FROM public.position_management_events WHERE created_at < NOW() - INTERVAL '14 days';
   GET DIAGNOSTICS step_count = ROW_COUNT;
   deleted_count := deleted_count + step_count;
 
@@ -581,6 +652,7 @@ ALTER TABLE public.ml_training_runs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.notifications ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.push_subscriptions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.system_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.position_management_events ENABLE ROW LEVEL SECURITY;
 
 -- Explicitly deny anon/authenticated access to sensitive tables
 REVOKE ALL ON public.exchange_connections FROM anon, authenticated;
@@ -626,6 +698,9 @@ CREATE POLICY "authenticated_read_ml_training_runs" ON public.ml_training_runs F
 
 DROP POLICY IF EXISTS "authenticated_read_notifications" ON public.notifications;
 CREATE POLICY "authenticated_read_notifications" ON public.notifications FOR SELECT TO authenticated USING (true);
+
+DROP POLICY IF EXISTS "authenticated_read_position_management_events" ON public.position_management_events;
+CREATE POLICY "authenticated_read_position_management_events" ON public.position_management_events FOR SELECT TO authenticated USING (true);
 
 -- Safe view for ml_models without leaking anything sensitive
 CREATE OR REPLACE VIEW public.ml_models_summary

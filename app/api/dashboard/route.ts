@@ -6,6 +6,7 @@ import { vectorToArray } from '@/engine/ml/features';
 import { UniverseScanner } from '@/engine/scanner/universe-scanner';
 import { buildLiquidityMap } from '@/engine/strategy/liquidity-mapper';
 import { evaluateStrategies } from '@/engine/strategy/strategies';
+import { resolveCanonicalSettings } from '@/engine/config/defaults';
 import type { OrderFlowMetrics } from '@/engine/types';
 
 export const dynamic = 'force-dynamic';
@@ -44,6 +45,7 @@ export async function GET() {
     statusRes,
     notifRes,
     connMetaRes,
+    posMgmtRes,
   ] = supabase
     ? await Promise.all([
         supabase.from('engine_settings').select('*').eq('profile_name', 'default').maybeSingle(),
@@ -59,7 +61,7 @@ export async function GET() {
         supabase
           .from('ml_training_runs')
           .select(
-            'id, candidate_version, previous_champion_version, folds_count, promoted, decision_reason, completed_at'
+            'id, candidate_version, previous_champion_version, folds_count, promoted, decision_reason, segment_metrics, completed_at'
           )
           .order('completed_at', { ascending: false })
           .limit(6),
@@ -77,8 +79,13 @@ export async function GET() {
           .eq('is_active', true)
           .limit(1)
           .maybeSingle(),
+        supabase
+          .from('position_management_events')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .limit(20),
       ])
-    : [null, null, null, null, null, null, null, null, null, null];
+    : [null, null, null, null, null, null, null, null, null, null, null];
 
   const settings = settingsRes?.data
     ? {
@@ -100,25 +107,7 @@ export async function GET() {
         staleDataThresholdMs: Number(settingsRes.data.stale_data_threshold_ms),
         emergencyStop: Boolean(settingsRes.data.emergency_stop),
       }
-    : {
-        tradingEnabled: false,
-        maxRiskPerTradePct: 0.8,
-        maxDailyLossPct: 3.0,
-        maxOpenPositions: 2,
-        maxAggregateExposurePct: 200,
-        maxLeveragePolicy: 20,
-        consecutiveLossLimit: 3,
-        cooldownMinutes: 15,
-        minMlProbability: 0.56,
-        minNetRr: 1.4,
-        momentumVolumeRatio: 1.3,
-        timeStopSeconds: 240,
-        enableMomentumHarvest: true,
-        enableLiquidityReversal: true,
-        preferLowNominalPrice: true,
-        staleDataThresholdMs: 3500,
-        emergencyStop: false,
-      };
+    : resolveCanonicalSettings();
 
   // If Railway engine responded directly, merge with DB history and return immediately
   if (enginePayload) {
@@ -134,6 +123,7 @@ export async function GET() {
       strategyMetrics: strategyMetricsRes?.data ?? [],
       riskEvents: logsRes?.data ?? [],
       notifications: notifRes?.data ?? [],
+      positionManagementEvents: posMgmtRes?.data ?? [],
       connectionMeta: connMetaRes?.data ?? null,
       engineHeartbeat: statusRes?.data ?? null,
     });
@@ -172,6 +162,7 @@ export async function GET() {
     sparkline: number[];
   }> = [];
   let bestOpportunity: Record<string, unknown> | null = null;
+  let mlChampionLoaded = false;
 
   try {
     if (client.hasCredentials()) {
@@ -207,6 +198,7 @@ export async function GET() {
     const liveClassifier = activeMlRow?.data?.artifact
       ? new GradientBoostedClassifier(activeMlRow.data.artifact)
       : null;
+    mlChampionLoaded = Boolean(liveClassifier && liveClassifier.getArtifact().trees.length > 0);
     const liveModelVersion = activeMlRow?.data?.version ?? 'untrained';
 
     // Real Public Binance USD-M Futures Universe Scan (top active pairs)
@@ -250,6 +242,7 @@ export async function GET() {
         const flow: OrderFlowMetrics = {
           symbol: cand.symbol,
           windowMs: 60_000,
+          dataSource: 'LIVE_L2_AGGTRADE',
           aggressiveBuyVolume: lastBar?.takerBuyQuoteVolume ?? 0,
           aggressiveSellVolume: Math.max(0, (lastBar?.quoteVolume ?? 0) - (lastBar?.takerBuyQuoteVolume ?? 0)),
           volumeDelta: 2 * (lastBar?.takerBuyQuoteVolume ?? 0) - (lastBar?.quoteVolume ?? 0),
@@ -361,14 +354,50 @@ export async function GET() {
 
   const trades = tradesRes?.data ?? [];
   const cumulativeFromDb = trades.reduce((s, t) => s + Number(t.net_pnl ?? 0), 0);
+  const heartbeatFresh = Boolean(
+    statusRes?.data?.heartbeat_at &&
+      Date.now() - new Date(statusRes.data.heartbeat_at).getTime() < 30_000
+  );
+  const readiness = statusRes?.data?.readiness_checks && heartbeatFresh
+    ? statusRes.data.readiness_checks
+    : {
+        isReadyToTrade: false,
+        checks: {
+          binanceRestReady: binancePublicConnected,
+          universeReady: topCandidates.length > 0,
+          candlesReady: bestOpportunity !== null,
+          orderbookReady: bestOpportunity !== null,
+          marketWsReady: Boolean(heartbeatFresh && statusRes?.data?.binance_ws_connected),
+          accountReady: Boolean(account.connected && account.canTrade && !account.canWithdraw),
+          userStreamReady: Boolean(heartbeatFresh && statusRes?.data?.user_stream_connected),
+          positionsReconciled: Boolean(heartbeatFresh && statusRes?.data?.last_reconciled_at),
+          mlModelReady: mlChampionLoaded,
+        },
+        blockingReasons: [
+          ...(!heartbeatFresh ? ['محرك Railway الخلفي غير متصل عبر ENGINE_URL'] : []),
+          ...(!account.connected ? ['حساب Binance غير مربوط'] : []),
+          ...(!mlChampionLoaded ? ['نموذج التعلم الآلي غير مدرّب بعد'] : []),
+        ],
+        checkedAt: Date.now(),
+      };
+
+  const derivedState =
+    statusRes?.data?.state ??
+    (settings.emergencyStop
+      ? 'EMERGENCY_STOP'
+      : readiness.isReadyToTrade
+        ? settings.tradingEnabled
+          ? 'TRADING'
+          : 'READY'
+        : binancePublicConnected
+          ? 'SCANNING'
+          : 'STOPPED');
 
   return NextResponse.json({
     source: 'vercel_direct',
-    engineOnline: Boolean(
-      statusRes?.data?.heartbeat_at &&
-        Date.now() - new Date(statusRes.data.heartbeat_at).getTime() < 30_000
-    ),
-    engineState: statusRes?.data?.state ?? (account.connected ? 'SCANNING' : 'STOPPED'),
+    engineOnline: heartbeatFresh,
+    engineState: derivedState,
+    readiness,
     binancePublicConnected,
     credentialsSource: credSource,
     maskedKey,
@@ -389,6 +418,7 @@ export async function GET() {
     strategyMetrics: strategyMetricsRes?.data ?? [],
     riskEvents: logsRes?.data ?? [],
     notifications: notifRes?.data ?? [],
+    positionManagementEvents: posMgmtRes?.data ?? [],
     connectionMeta: connMetaRes?.data ?? null,
     engineHeartbeat: statusRes?.data ?? null,
   });

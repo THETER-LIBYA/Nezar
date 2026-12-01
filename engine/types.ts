@@ -6,10 +6,30 @@ export type EngineRunState =
   | 'STOPPED'
   | 'INITIALIZING'
   | 'SCANNING'
+  | 'READY'
   | 'TRADING'
   | 'PAUSED_RISK'
   | 'ERROR'
   | 'EMERGENCY_STOP';
+
+export interface ReadinessChecks {
+  binanceRestReady: boolean;
+  universeReady: boolean;
+  candlesReady: boolean;
+  orderbookReady: boolean;
+  marketWsReady: boolean;
+  accountReady: boolean;
+  userStreamReady: boolean;
+  positionsReconciled: boolean;
+  mlModelReady: boolean;
+}
+
+export interface ReadinessReport {
+  isReadyToTrade: boolean;
+  checks: ReadinessChecks;
+  blockingReasons: string[];
+  checkedAt: number;
+}
 
 export interface Candle {
   openTime: number;
@@ -107,9 +127,11 @@ export interface OrderFlowMetrics {
   suddenLiquidityRemoval: boolean;
   largeTradesCount: number;
   absorptionScore: number; // [0, 1]
+  absorptionBias?: 'BULLISH_ABSORPTION' | 'BEARISH_ABSORPTION' | 'NONE';
   marketImpactBpsPer10k: number;
   priceResponseRatio: number;
   capturedAt: number;
+  dataSource?: 'LIVE_L2_AGGTRADE' | 'HISTORICAL_CANDLE_PROXY';
 }
 
 export type LiquidityLevelType =
@@ -274,6 +296,45 @@ export interface AccountSnapshot {
   error?: string;
 }
 
+export type PositionRiskLevel = 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+
+export type PositionManagementAction =
+  | 'HOLD'
+  | 'TIGHTEN_SL'
+  | 'PARTIAL_EXIT'
+  | 'FULL_EXIT'
+  | 'PROFIT_PROTECT';
+
+export interface PositionIntelligenceEvaluation {
+  symbol: string;
+  evaluatedAt: number;
+  markPrice: number;
+  grossUnrealizedPnl: number;
+  estimatedEntryCostUsdt: number;
+  estimatedCloseCostUsdt: number;
+  estimatedCloseCostBps: number;
+  netUnrealizedPnl: number;
+  peakGrossPnl: number;
+  peakNetPnl: number;
+  drawdownFromPeakUsdt: number;
+  drawdownFromPeakPct: number;
+  trailingProtectedActive: boolean;
+  trailingFloorNetPnl: number | null;
+  currentR: number;
+  mfePct: number;
+  maePct: number;
+  reversalEvidenceCount: number;
+  reversalSignals: string[];
+  reversalProbability: number;
+  riskLevel: PositionRiskLevel;
+  action: PositionManagementAction;
+  closeFraction: number; // 0 for hold/sl, 0.5 for partial, 1.0 for full
+  suggestedStopPrice: number | null;
+  suggestedTpPrice: number | null;
+  deferDueToSpreadSpike: boolean;
+  reason: string;
+}
+
 export interface OpenPositionState {
   symbol: string;
   direction: Direction;
@@ -293,6 +354,22 @@ export interface OpenPositionState {
   openedAt?: number;
   maePct?: number;
   mfePct?: number;
+  peakGrossPnl?: number;
+  peakNetPnl?: number;
+  trailingFloorNetPnl?: number | null;
+  entryCommissionPaid?: number;
+  entrySpreadCostEst?: number;
+  entrySlippageBps?: number;
+  initialQuantity?: number;
+  realizedPnlAccumulated?: number;
+  totalCommissionPaid?: number;
+  fundingFeesPaid?: number;
+  partialExitCount?: number;
+  adaptivePartialTriggered?: boolean;
+  processedTradeIds?: number[];
+  signalCandleCloseTime?: number;
+  lastIntelAt?: number;
+  lastIntelEval?: PositionIntelligenceEvaluation;
   strategy?: StrategyType;
   signalId?: string;
   modelVersion?: string;

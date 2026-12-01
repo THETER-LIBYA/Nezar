@@ -22,6 +22,7 @@ import { DashboardHome } from './DashboardHome';
 import { HistoryView } from './HistoryView';
 import { SettingsView } from './SettingsView';
 import { StatsMlView } from './StatsMlView';
+import { resolveCanonicalSettings } from '@/engine/config/defaults';
 import type { DashboardData } from './types';
 
 type ActiveTab = 'home' | 'stats' | 'history' | 'settings';
@@ -46,25 +47,7 @@ const INITIAL_DASHBOARD: DashboardData = {
     cumulativeRealizedPnl: 0,
     lastSyncedAt: 0,
   },
-  settings: {
-    tradingEnabled: false,
-    maxRiskPerTradePct: 0.8,
-    maxDailyLossPct: 3.0,
-    maxOpenPositions: 2,
-    maxAggregateExposurePct: 200,
-    maxLeveragePolicy: 20,
-    consecutiveLossLimit: 3,
-    cooldownMinutes: 15,
-    minMlProbability: 0.56,
-    minNetRr: 1.4,
-    momentumVolumeRatio: 1.3,
-    timeStopSeconds: 240,
-    enableMomentumHarvest: true,
-    enableLiquidityReversal: true,
-    preferLowNominalPrice: true,
-    staleDataThresholdMs: 3500,
-    emergencyStop: false,
-  },
+  settings: resolveCanonicalSettings(),
   openPositions: [],
   bestOpportunity: null,
   tradeHistory: [],
@@ -170,23 +153,31 @@ export function TradingApp() {
     await fetchDashboard();
   };
 
-  const connectionLabel = data.account.connected
-    ? 'متصل'
-    : data.binancePublicConnected
-      ? 'فحص عام'
-      : 'غير متصل';
+  const isReadyToTrade = data.engineState === 'READY' || Boolean(data.readiness?.isReadyToTrade);
 
-  const connectionTone = data.account.connected
-    ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
-    : data.binancePublicConnected
-      ? 'bg-cyan-500/15 border-cyan-400/40 text-cyan-200'
-      : 'bg-rose-500/15 border-rose-400/40 text-rose-300';
+  const connectionLabel = isTradingActive
+    ? 'يتداول الآن'
+    : isReadyToTrade
+      ? 'جاهز للتداول'
+      : data.account.connected
+        ? 'متصل (فحص)'
+        : data.binancePublicConnected
+          ? 'فحص عام'
+          : 'غير متصل';
 
-  const connectionDot = data.account.connected
-    ? 'bg-emerald-400'
-    : data.binancePublicConnected
-      ? 'bg-cyan-400'
-      : 'bg-rose-400';
+  const connectionTone =
+    isTradingActive || isReadyToTrade
+      ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+      : data.account.connected || data.binancePublicConnected
+        ? 'bg-cyan-500/15 border-cyan-400/40 text-cyan-200'
+        : 'bg-rose-500/15 border-rose-400/40 text-rose-300';
+
+  const connectionDot =
+    isTradingActive || isReadyToTrade
+      ? 'bg-emerald-400'
+      : data.account.connected || data.binancePublicConnected
+        ? 'bg-cyan-400'
+        : 'bg-rose-400';
 
   return (
     <div className="relative min-h-screen bg-[#03080b] text-slate-50 flex flex-col">
@@ -464,7 +455,43 @@ export function TradingApp() {
                 )}
               </div>
 
-              {data.notifications && data.notifications.length > 0 && (
+                {data.readiness && (
+                  <div className="space-y-1.5 pt-2 border-t border-slate-800">
+                    <div className="flex items-center justify-between text-[11px] font-semibold">
+                      <span className="text-slate-400">فحوصات الجاهزية للتداول:</span>
+                      <span className={data.readiness.isReadyToTrade ? 'text-emerald-400' : 'text-amber-300'}>
+                        {data.readiness.isReadyToTrade ? 'مكتمل' : 'غير مكتمل'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1 text-[10px]">
+                      {(
+                        [
+                          ['REST', data.readiness.checks.binanceRestReady],
+                          ['الماسح', data.readiness.checks.universeReady],
+                          ['الشموع', data.readiness.checks.candlesReady],
+                          ['الدفتر L2', data.readiness.checks.orderbookReady],
+                          ['Market WS', data.readiness.checks.marketWsReady],
+                          ['الحساب', data.readiness.checks.accountReady],
+                          ['User Stream', data.readiness.checks.userStreamReady],
+                          ['المطابقة', data.readiness.checks.positionsReconciled],
+                          ['نموذج ML', data.readiness.checks.mlModelReady],
+                        ] as const
+                      ).map(([label, ok]) => (
+                        <div
+                          key={label}
+                          className={`flex items-center justify-between rounded px-2 py-1 ${
+                            ok ? 'bg-emerald-500/10 text-emerald-300' : 'bg-slate-900 text-slate-400'
+                          }`}
+                        >
+                          <span>{label}</span>
+                          <span>{ok ? '✓' : '✕'}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {data.notifications && data.notifications.length > 0 && (
                 <div className="space-y-1.5 pt-2 border-t border-slate-800">
                   <div className="text-[11px] font-semibold text-slate-400">أحدث الإشعارات:</div>
                   {data.notifications.slice(0, 3).map((n) => (
@@ -528,6 +555,14 @@ export function TradingApp() {
             <p className="text-xs text-slate-300 leading-relaxed">
               سيقوم المحرك بإرسال أوامر فعلية إلى حساب Binance USDⓈ-M Futures الحقيقي عند تطابق شروط السيولة واحتمال ML ({(data.settings.minMlProbability * 100).toFixed(0)}%) ومخاطرة ({data.settings.maxRiskPerTradePct}%).
             </p>
+            {data.readiness && !data.readiness.isReadyToTrade && (
+              <div className="rounded-xl bg-amber-500/15 border border-amber-400/40 p-2.5 text-[11px] text-amber-200 space-y-1">
+                <div className="font-bold">فحوصات الجاهزية غير مكتملة:</div>
+                {data.readiness.blockingReasons.slice(0, 3).map((reason, idx) => (
+                  <div key={idx}>• {reason}</div>
+                ))}
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-2.5">
               <button
                 type="button"
@@ -632,35 +667,56 @@ export function TradingApp() {
               </p>
             ) : (
               <div className="space-y-2.5 max-h-[60vh] overflow-y-auto">
-                {data.openPositions.map((p) => (
-                  <div
-                    key={p.symbol}
-                    className="rounded-xl bg-slate-900/80 border border-slate-800 p-3 text-xs space-y-2"
-                  >
-                    <div className="flex justify-between font-bold">
-                      <span dir="ltr">
-                        {p.symbol} ({p.direction} {p.leverage}x)
-                      </span>
-                      <span
-                        dir="ltr"
-                        className={p.unrealizedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}
-                      >
-                        {p.unrealizedPnl >= 0 ? '+' : ''}
-                        {p.unrealizedPnl.toFixed(4)} USDT
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-slate-400 tabular-nums">
-                      الدخول: {p.entryPrice} | المارك: {p.markPrice} | التصفية: {p.liquidationPrice}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleClosePosition(p.symbol)}
-                      className="w-full rounded-lg bg-rose-500/20 border border-rose-500/40 py-2 text-rose-200 font-semibold"
+                {data.openPositions.map((p) => {
+                  const intel =
+                    p.lastIntelEval ??
+                    data.positionIntelligence?.find((item) => item.symbol === p.symbol);
+                  return (
+                    <div
+                      key={p.symbol}
+                      className="rounded-xl bg-slate-900/80 border border-slate-800 p-3 text-xs space-y-2"
                     >
-                      إغلاق الصفقة فوراً
-                    </button>
-                  </div>
-                ))}
+                      <div className="flex justify-between font-bold">
+                        <span dir="ltr">
+                          {p.symbol} ({p.direction} {p.leverage}x)
+                        </span>
+                        <span
+                          dir="ltr"
+                          className={p.unrealizedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}
+                        >
+                          {p.unrealizedPnl >= 0 ? '+' : ''}
+                          {p.unrealizedPnl.toFixed(4)} USDT
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 tabular-nums">
+                        الدخول: {p.entryPrice} | المارك: {p.markPrice} | التصفية: {p.liquidationPrice}
+                      </div>
+                      {intel && (
+                        <div className="rounded-lg bg-slate-950/70 border border-slate-800/80 p-2 text-[11px] space-y-1">
+                          <div className="flex justify-between">
+                            <span className="text-slate-400">صافي العائم / الذروة:</span>
+                            <span dir="ltr" className="font-mono text-cyan-300">
+                              {intel.netUnrealizedPnl.toFixed(3)} / {intel.peakNetPnl.toFixed(3)} USDT
+                            </span>
+                          </div>
+                          <div className="flex justify-between">
+                            <span className="text-slate-400">خطر الانعكاس / القرار:</span>
+                            <span dir="ltr" className="font-mono text-amber-300">
+                              {intel.riskLevel} ({(intel.reversalProbability * 100).toFixed(0)}%) · {intel.action}
+                            </span>
+                          </div>
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handleClosePosition(p.symbol)}
+                        className="w-full rounded-lg bg-rose-500/20 border border-rose-500/40 py-2 text-rose-200 font-semibold"
+                      >
+                        إغلاق الصفقة فوراً
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>

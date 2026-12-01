@@ -103,6 +103,26 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    let engineReloaded = false;
+    const engineUrl = process.env.ENGINE_URL?.trim();
+    const engineApiKey = process.env.ENGINE_API_KEY?.trim();
+    if (savedToSupabase && engineUrl) {
+      try {
+        const reloadResp = await fetch(`${engineUrl.replace(/\/+$/, '')}/control`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(engineApiKey ? { Authorization: `Bearer ${engineApiKey}` } : {}),
+          },
+          body: JSON.stringify({ action: 'RELOAD_CREDENTIALS' }),
+          signal: AbortSignal.timeout(5000),
+        });
+        engineReloaded = reloadResp.ok;
+      } catch {
+        engineReloaded = false;
+      }
+    }
+
     return NextResponse.json({
       ok: true,
       maskedKey: maskApiKey(apiKey),
@@ -117,6 +137,7 @@ export async function POST(req: NextRequest) {
         timeOffsetMs: client.getTimeOffsetMs(),
       },
       savedToSupabase,
+      engineReloaded,
       saveError,
     });
   } catch (err) {

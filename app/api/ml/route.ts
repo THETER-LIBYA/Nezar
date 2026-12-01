@@ -3,12 +3,19 @@ import { z } from 'zod';
 import { getSupabaseServiceClient } from '@/lib/supabase/server';
 import { resolveServerBinanceClient } from '@/lib/server/binance-resolver';
 import { fetchRealHistoricalKlines } from '@/engine/data/binance-public-data';
-import { buildLabeledSamplesFromCandles, runWalkForwardTraining } from '@/engine/ml/trainer';
+import { runHistoricalBacktest, runPaperReplayWalkForward } from '@/engine/backtest/backtest-engine';
+import { GradientBoostedClassifier } from '@/engine/ml/gbdt';
+import {
+  buildLabeledSamplesFromCandles,
+  buildLabeledSamplesFromRealTrades,
+  runWalkForwardTraining,
+} from '@/engine/ml/trainer';
 
 const MLActionSchema = z.object({
-  action: z.enum(['TRAIN_WALK_FORWARD', 'ROLLBACK']),
+  action: z.enum(['TRAIN_WALK_FORWARD', 'ROLLBACK', 'PAPER_REPLAY_BACKTEST']),
   symbols: z.array(z.string()).optional(),
   targetVersion: z.string().optional(),
+  bars1m: z.number().int().min(200).max(1500).optional(),
 });
 
 export async function POST(req: NextRequest) {
@@ -40,20 +47,97 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, activeVersion: parsed.data.targetVersion });
     }
 
-    // TRAIN_WALK_FORWARD on real Binance USD-M Futures historical candles
     const { client } = await resolveServerBinanceClient();
     const symbols = parsed.data.symbols?.length ? parsed.data.symbols.slice(0, 3) : ['BTCUSDT', 'ETHUSDT'];
 
+    if (parsed.data.action === 'PAPER_REPLAY_BACKTEST') {
+      const sym = symbols[0] ?? 'BTCUSDT';
+      const bars1m = parsed.data.bars1m ?? 1000;
+      const [klines, c1h] = await Promise.all([
+        fetchRealHistoricalKlines(client, sym, bars1m),
+        client.getKlines(sym, '1h', Math.ceil(bars1m / 60) + 48),
+      ]);
+
+      // Use active DB champion if present, otherwise full walk-forward replay split
+      let activeClassifier: GradientBoostedClassifier | null = null;
+      if (supabase) {
+        const { data: activeRow } = await supabase
+          .from('ml_models')
+          .select('artifact')
+          .eq('is_active', true)
+          .limit(1)
+          .maybeSingle();
+        if (activeRow?.artifact) {
+          activeClassifier = new GradientBoostedClassifier(activeRow.artifact);
+        }
+      }
+
+      const replayReport =
+        klines.candles1m.length >= 240
+          ? runPaperReplayWalkForward({
+              symbol: sym,
+              candles1m: klines.candles1m,
+              candles5m: klines.candles5m,
+              candles15m: klines.candles15m,
+              candles1h: c1h,
+              initialEquityUsdt: 1000,
+            })
+          : null;
+
+      const activeModelReplay = activeClassifier
+        ? runHistoricalBacktest({
+            symbol: sym,
+            candles1m: klines.candles1m,
+            candles5m: klines.candles5m,
+            candles15m: klines.candles15m,
+            candles1h: c1h,
+            classifier: activeClassifier,
+            initialEquityUsdt: 1000,
+            useAdaptivePositionIntel: true,
+          })
+        : null;
+
+      return NextResponse.json({
+        ok: true,
+        symbol: sym,
+        candles1mCount: klines.candles1m.length,
+        replayReport,
+        activeModelReplay,
+      });
+    }
+
+    // TRAIN_WALK_FORWARD on real Binance USD-M Futures historical candles + Real Closed Trade Feedback
     const allSamples = [];
     for (const sym of symbols) {
-      const klines = await fetchRealHistoricalKlines(client, sym, 600);
+      const [klines, c1h] = await Promise.all([
+        fetchRealHistoricalKlines(client, sym, parsed.data.bars1m ?? 800),
+        client.getKlines(sym, '1h', 60),
+      ]);
       const samples = buildLabeledSamplesFromCandles(
         sym,
         klines.candles1m,
         klines.candles5m,
-        klines.candles15m
+        klines.candles15m,
+        14,
+        c1h
       );
       allSamples.push(...samples);
+    }
+
+    // Merge real closed trade samples from Supabase ml_features for closed-loop adaptive learning
+    let realTradeSamplesCount = 0;
+    if (supabase) {
+      const { data: realFeatureRows } = await supabase
+        .from('ml_features')
+        .select('symbol, candle_close_time, strategy, direction, features, label, realized_r, early_exit_reason')
+        .not('label', 'is', null)
+        .order('candle_close_time', { ascending: true })
+        .limit(500);
+      if (realFeatureRows && realFeatureRows.length > 0) {
+        const realSamples = buildLabeledSamplesFromRealTrades(realFeatureRows);
+        realTradeSamplesCount = realSamples.length;
+        allSamples.push(...realSamples);
+      }
     }
 
     if (allSamples.length < 60) {
@@ -130,6 +214,7 @@ export async function POST(req: NextRequest) {
         previous_champion_version: prevVersion,
         folds_count: result.foldsCount,
         metrics: result.oosMetrics,
+        segment_metrics: result.segmentMetrics,
         promoted: result.promoted,
         decision_reason: result.decisionReason,
         completed_at: new Date().toISOString(),
@@ -140,8 +225,10 @@ export async function POST(req: NextRequest) {
       ok: true,
       version: result.version,
       samplesCount: allSamples.length,
+      realTradeSamplesCount,
       foldsCount: result.foldsCount,
       oosMetrics: result.oosMetrics,
+      segmentMetrics: result.segmentMetrics,
       driftPsi: result.driftPsi,
       leakageCheckPassed: result.leakageCheckPassed,
       lookaheadCheckPassed: result.lookaheadCheckPassed,

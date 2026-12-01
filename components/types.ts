@@ -35,6 +35,22 @@ export interface DashboardSettings {
   emergencyStop: boolean;
 }
 
+export interface DashboardPositionIntel {
+  symbol: string;
+  evaluatedAt: number;
+  netUnrealizedPnl: number;
+  peakNetPnl: number;
+  trailingProtectedActive: boolean;
+  trailingFloorNetPnl: number | null;
+  estimatedCloseCostBps: number;
+  reversalEvidenceCount: number;
+  reversalSignals: string[];
+  reversalProbability: number;
+  riskLevel: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+  action: 'HOLD' | 'TIGHTEN_SL' | 'PARTIAL_EXIT' | 'FULL_EXIT' | 'PROFIT_PROTECT';
+  reason: string;
+}
+
 export interface DashboardOpenPosition {
   symbol: string;
   direction: 'LONG' | 'SHORT';
@@ -50,6 +66,27 @@ export interface DashboardOpenPosition {
   stopLossPrice?: number;
   takeProfit1Price?: number;
   takeProfit2Price?: number;
+  peakGrossPnl?: number;
+  peakNetPnl?: number;
+  trailingFloorNetPnl?: number | null;
+  lastIntelEval?: DashboardPositionIntel;
+}
+
+export interface DashboardReadinessReport {
+  isReadyToTrade: boolean;
+  checks: {
+    binanceRestReady: boolean;
+    universeReady: boolean;
+    candlesReady: boolean;
+    orderbookReady: boolean;
+    marketWsReady: boolean;
+    accountReady: boolean;
+    userStreamReady: boolean;
+    positionsReconciled: boolean;
+    mlModelReady: boolean;
+  };
+  blockingReasons: string[];
+  checkedAt: number;
 }
 
 export interface DashboardOpportunity {
@@ -90,6 +127,10 @@ export interface DashboardTradeRow {
   r_multiple: number;
   exit_reason: string;
   outcome: 'WIN' | 'LOSS' | 'BREAKEVEN';
+  peak_net_pnl?: number | null;
+  protected_pnl?: number | null;
+  left_on_table_pnl?: number | null;
+  early_exit_triggered?: boolean;
   closed_at: string;
 }
 
@@ -114,12 +155,25 @@ export interface DashboardData {
   source: string;
   engineOnline: boolean;
   engineState: string;
+  readiness?: DashboardReadinessReport;
   binancePublicConnected?: boolean;
   credentialsSource?: string;
   maskedKey?: string;
   account: DashboardAccount;
   settings: DashboardSettings;
   openPositions: DashboardOpenPosition[];
+  positionIntelligence?: DashboardPositionIntel[];
+  positionManagementEvents?: Array<{
+    id: string;
+    symbol: string;
+    action: string;
+    risk_level: string;
+    reversal_probability: number;
+    net_unrealized_pnl: number;
+    peak_net_pnl: number;
+    reason: string;
+    created_at: string;
+  }>;
   openOrders?: Array<{
     orderId: number;
     symbol: string;
@@ -160,6 +214,7 @@ export interface DashboardData {
     folds_count: number;
     promoted: boolean;
     decision_reason: string;
+    segment_metrics?: Record<string, unknown>;
     completed_at?: string;
   }>;
   strategyMetrics?: Array<{

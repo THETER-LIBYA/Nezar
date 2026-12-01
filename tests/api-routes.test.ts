@@ -141,6 +141,69 @@ describe('Next.js App Router API Route Security & Validation', () => {
     expect(validBody.maskedKey).toBe('AbCd****WxYz');
     expect(validBody.verification.ipRestricted).toBe(true);
     expect(validBody.verification.serverEgressIp).toBe('35.190.10.2');
+
+    // Test saveEncrypted=true -> encrypts with AES-256-GCM, stores in exchange_connections, and notifies ENGINE_URL
+    process.env.ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    process.env.ENGINE_URL = 'https://engine.railway.test';
+    process.env.ENGINE_API_KEY = 'rail-secret-token';
+
+    const storedRows: Array<Record<string, unknown>> = [];
+    let engineReloadCalled = false;
+    mockSupabase.getSupabaseServiceClient.mockReturnValue({
+      from: vi.fn((table: string) => {
+        if (table === 'accounts') {
+          return {
+            upsert: vi.fn(() => ({
+              select: vi.fn(() => ({
+                single: vi.fn(async () => ({ data: { id: 'acct-uuid-1' }, error: null })),
+              })),
+            })),
+          };
+        }
+        return {
+          update: vi.fn(() => ({ eq: vi.fn(async () => ({ error: null })) })),
+          insert: vi.fn(async (row: Record<string, unknown>) => {
+            storedRows.push(row);
+            return { error: null };
+          }),
+        };
+      }),
+    } as never);
+
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === 'https://engine.railway.test/control') {
+        engineReloadCalled =
+          init?.method === 'POST' &&
+          JSON.stringify(init.headers).includes('Bearer rail-secret-token') &&
+          String(init.body).includes('RELOAD_CREDENTIALS');
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return prevFetch(input, init);
+    }) as typeof fetch;
+
+    const saveResp = await verifyBinance(
+      new NextRequest('http://localhost/api/binance/verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          apiKey: 'AbCdEfGhIjKlMnOpQrStUvWxYz',
+          apiSecret: 'SecretKeyValue1234567890ABCD',
+          saveEncrypted: true,
+        }),
+      })
+    );
+    expect(saveResp.status).toBe(200);
+    const saveBody = await saveResp.json();
+    expect(saveBody.savedToSupabase).toBe(true);
+    expect(saveBody.engineReloaded).toBe(true);
+    expect(engineReloadCalled).toBe(true);
+    expect(storedRows[0]?.api_key_masked).toBe('AbCd****WxYz');
+    expect(String(storedRows[0]?.api_key_encrypted)).not.toContain('AbCdEfGhIjKlMnOpQrStUvWxYz');
+    expect(String(storedRows[0]?.api_secret_encrypted)).not.toContain('SecretKeyValue1234567890ABCD');
+
+    delete process.env.ENGINE_URL;
+    delete process.env.ENGINE_API_KEY;
   });
 
   it('POST /api/engine/control gates START_TRADING on valid credentials & executes STOP_TRADING cleanly', async () => {

@@ -20,22 +20,37 @@
 └──────────────────────────────┘                              └──────────────────────────────┘
 ```
 
-- **الواجهة الأمامية وواجهات API القصيرة (Vercel):** `/app/`, `/components/`, `/hooks/`, `/public/` — خفيفة، تستقبل الحالة من المحرك أو Binance/Supabase مباشرة دون إجراء حسابات ثقيلة في المتصفح.
-- **محرك التداول الخلفي المستمر (Railway):** `/engine/` — يدير WebSocket الحية، ماسح العقود (`Universe Scanner`)، خرائط السيولة (`PDH/PDL`, `Asian Session 00:00–08:00 UTC`, `UTC VWAP`, `EQH/EQL`, `Swings`)، استراتيجيتي `Momentum Harvest` و`Liquidity Reversal`، محرك المخاطر والتكاليف، مدير الأوامر (`OrderExecutionManager`)، والتدريب الدوري للنموذج.
-- **قاعدة البيانات (Supabase):** `/supabase/migrations/001_nizar_quant_scalper.sql` — 21 جدولاً مؤمناً بسياسات RLS لحفظ الإعدادات، المفاتيح المشفرة، الصفقات، الأوامر، الميزات، النماذج، والإشعارات.
+- **الواجهة الأمامية وواجهات API القصيرة (Vercel):** `/app/`, `/components/`, `/hooks/`, `/public/` — خفيفة، تعرض حالات `SCANNING` و`READY` و`TRADING` الحقيقية وتفاصيل الجاهزية (`Readiness Checks`) وإدارة الصفقات الذكية.
+- **محرك التداول الخلفي المستمر (Railway):** `/engine/` — يدير **Continuous Market Intelligence** (يعمل الماسح وWebSocket وOrder Flow وخرائط السيولة باستمرار حتى عند إيقاف التداول)، بوابة الجاهزية الصارمة `READY` قبل السماح بـ `TRADING`، **PositionIntelligenceManager** لتتبع الذروة وحماية الأرباح والخروج المبكر متعدد الإشارات، معيرة تكلفة التنفيذ `ExecutionCostCalibrator`، وإعادة المزامنة وتحديث وقف الخسارة دون فجوة زمنية (`Zero-Gap SL Update`).
+- **قاعدة البيانات (Supabase):** `/supabase/migrations/001_nizar_quant_scalper.sql` — 22 جدولاً مؤمناً بسياسات RLS لحفظ الإعدادات، المفاتيح المشفرة، الصفقات، الأوامر، الميزات، النماذج، الإشعارات، وأحداث إدارة الصفقات الذكية (`position_management_events`).
 
 ---
 
-## 2. هيكل الملفات (Project Structure)
+## 2. الذكاء المستمر وإدارة الصفقات التكيفية (Continuous & Adaptive Engine)
+
+1. **فصل حالات التشغيل (`SCANNING` vs `READY` vs `TRADING`):**
+   - تستمر WebSockets والماسح وتحديث الشموع وتدفق الأوامر بالعمل حتى عند إيقاف التداول.
+   - لا ينتقل المحرك إلى `READY` ولا يسمح ببدء `TRADING` (يرفض `POST /control` بـ HTTP 409) إلا بعد تحقق 9 فحوصات حقيقية: REST, Universe, Candles, Orderbook L2, Market WS, Account API, User Data Stream, Reconciled Positions, ووجود نموذج ML مدرب نشط.
+   - عند الضغط على `START TRADING` يبدأ فوراً من الحالة الدافئة دون تصفير البيانات أو WebSockets.
+2. **PositionIntelligenceManager (`/engine/execution/position-intelligence.ts`):**
+   - يعيد تقييم كل صفقة مفتوحة كل ~1 ثانية (عند `aggTrade`/`markPrice` و عند إغلاق كل شمعة `1m` وبدورية 5 ثوانٍ).
+   - يدمج 9+ إشارات مستقلة (دلتا التداول، اختلال L5/L20، الامتصاص الاتجاهي `absorptionBias`، سحب السيولة الفجائي `suddenLiquidityRemoval` المتوافق مع حجم الصفقات، رفض الذيول، `MICRO_CHOCH_BREAK`، تلاشي الزخم، اتجاه 5m/15m وVWAP، وتكلفة الإغلاق الحقيقية `estimateRealCloseCost`).
+   - **Noise Guard:** لا يخرج مبكراً بسبب شمعة معاكسة واحدة؛ يتطلب 3+ إشارات متوافقة أو اختراق حاجز حماية الأرباح.
+   - **Dynamic Profit Protection:** يسجل `peakGrossPnl` و`peakNetPnl` بعد الرسوم والانزلاق والتمويل ويفعّل `PROFIT_PROTECT` متكيفاً مع ATR والتقلب والاتجاه.
+   - **Zero-Gap SL Update & Spread-Spike Deferral:** يضع وقف الخسارة الجديد قبل إلغاء القديم مع حماية `exitOrderInFlight` وإعادة حساب TP1/TP2 عند التنفيذ الجزئي للدخول (`Partial Entry Fill`).
+
+---
+
+## 3. هيكل الملفات (Project Structure)
 
 ```text
 ├── app/
 │   ├── api/
 │   │   ├── binance/verify/route.ts   # التحقق الفعلي من مفاتيح Binance وحفظها مشفرة بـ AES-256-GCM
 │   │   ├── dashboard/route.ts        # جلب بيانات اللوحة (من Railway Engine أو Binance/Supabase مباشرة)
-│   │   ├── engine/control/route.ts   # تشغيل / إيقاف / إيقاف طارئ / إغلاق صفقة مباشرة
+│   │   ├── engine/control/route.ts   # تشغيل (مع بوابة الجاهزية 409) / إيقاف / إيقاف طارئ / إغلاق صفقة
 │   │   ├── health/route.ts           # فحص الجاهزية والاتصال الحقيقي
-│   │   ├── ml/route.ts               # تدريب Walk-Forward على شموع Binance الفعلية أو Rollback
+│   │   ├── ml/route.ts               # تدريب Walk-Forward + تغذية الصفقات الحقيقية + Paper Replay Backtest + Rollback
 │   │   ├── push/route.ts             # تسجيل اشتراكات Web Push (VAPID)
 │   │   └── settings/route.ts         # حفظ إعدادات المخاطر والاستراتيجية
 │   ├── globals.css
@@ -43,26 +58,29 @@
 │   └── page.tsx
 ├── components/                       # مكونات الواجهة (RTL Arabic Mobile-First PWA)
 ├── engine/
+│   ├── backtest/                     # Historical Backtest & Purged Walk-Forward Paper Replay Simulator
 │   ├── binance/                      # REST client (HMAC-SHA256 + Rate-Limit), WS manager, OrderBook
 │   ├── data/                         # جلب بيانات الشموع التاريخية الحقيقية من Binance
-│   ├── execution/                    # Idempotent OrderExecutionManager + SL/TP1/TP2 + Breakeven
-│   ├── ml/                           # GBDT + Platt Calibration + Purged Walk-Forward + PSI Drift
+│   ├── execution/                    # OrderExecutionManager (Zero-Gap SL, Partial Fills) + PositionIntelligenceManager
+│   ├── ml/                           # GBDT + Platt + Strategy-Specific Labeling + Segmented OOS Evaluation
 │   ├── notifications/                # خدمة إشعارات Web Push الحقيقية
-│   ├── risk/                         # حاسبة الحجم، الرافعة، تكاليف التنفيذ، والقواطع (Circuit Breakers)
+│   ├── risk/                         # حاسبة الحجم، ExecutionCostCalibrator، تكاليف الإغلاق، والقواطع
 │   ├── scanner/                      # فرز أزواج USDⓈ-M Futures
 │   ├── strategy/                     # Liquidity Mapper + Order Flow + Momentum Harvest + Reversal
 │   ├── utils/                        # Structured Redacted Logger
 │   └── index.ts                      # نقطة تشغيل المحرك الخلفي + خادم /health /state /control
+├── scripts/
+│   └── run-backtest.ts               # تشغيل Backtest & Walk-Forward Paper Replay على بيانات Binance التاريخية
 ├── lib/
 │   ├── crypto/secrets.ts             # تشفير/فك تشفير AES-256-GCM وإخفاء الأسرار في السجلات
 │   ├── server/binance-resolver.ts    # استرجاع مفاتيح Binance من البيئة أو Supabase المشفر
 │   └── supabase/                     # عميل Supabase للخادم والمتصفح
 ├── supabase/migrations/
-│   └── 001_nizar_quant_scalper.sql   # المخطط النهائي الكامل (21 جدول + فهارس + Triggers + RLS + Cleanup RPC)
+│   └── 001_nizar_quant_scalper.sql   # المخطط النهائي الكامل (22 جدول + فهارس + ALTER ترقية تلقائي + Triggers + RLS)
 ├── deploy/
 │   ├── vercel.env.example            # قالب متغيرات البيئة للواجهة (Vercel)
 │   └── railway.env.example           # قالب متغيرات البيئة للمحرك الخلفي (Railway)
-├── tests/                            # اختبارات Vitest شاملة (فلاتر Binance، المخاطر، ML، التنفيذ، API)
+├── tests/                            # اختبارات Vitest شاملة (بما فيها 9 سيناريوهات إدارة الصفقات وأمان التنفيذ)
 ├── Dockerfile                        # حاوية تشغيل المحرك الخلفي على Railway
 ├── railway.toml                      # إعدادات البناء وفحص الصحة /health على Railway
 └── .env.example                      # القالب الشامل الموحّد لمتغيرات البيئة
@@ -70,10 +88,11 @@
 
 ---
 
-## 3. إعداد قاعدة البيانات (Supabase SQL)
+## 4. إعداد قاعدة البيانات (Supabase SQL)
 
 ملف الترحيل `/supabase/migrations/001_nizar_quant_scalper.sql` نهائي وقابل لإعادة التشغيل بأمان (`Idempotent`)، ويحتوي على:
-- الجداول الـ 21 الكاملة (`accounts`, `exchange_connections`, `engine_settings`, `engine_status`, `market_snapshots`, `liquidity_levels`, `signals`, `positions`, `orders`, `fills`, `trade_history`, `execution_costs`, `risk_events`, `strategy_metrics`, `ml_features`, `ml_datasets`, `ml_models`, `ml_training_runs`, `notifications`, `push_subscriptions`, `system_logs`).
+- الجداول الـ 22 الكاملة (تشمل `position_management_events` + أعمدة `readiness_checks`, `peak_net_pnl`, `trailing_floor_net_pnl`, `protected_pnl`, `left_on_table_pnl`, `segment_metrics`).
+- مقطع ترقية آمن (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`) لتحديث قواعد البيانات القائمة دون فقدان بيانات.
 - الدوال والزنادات (`set_updated_at`, `cleanup_ephemeral_market_data`).
 - العرض الآمن `ml_models_summary` (`security_invoker = true`).
 - تفعيل `RLS` على كافة الجداول ومنع وصول `anon` و`authenticated` إلى الجداول الحساسة (`exchange_connections`, `push_subscriptions`, `system_logs`).
@@ -84,7 +103,7 @@
 
 ---
 
-## 4. تنظيم متغيرات البيئة (الواجهة + الخلفية)
+## 5. تنظيم متغيرات البيئة (الواجهة + الخلفية)
 
 تم فصل وتنظيم متغيرات البيئة بالكامل في ثلاثة ملفات:
 - `.env.example` (القالب المرجعي الكامل مقسم بوضوح)
@@ -134,7 +153,7 @@ npx web-push generate-vapid-keys
 
 ---
 
-## 5. النشر والتشغيل (Deployment & Local Dev)
+## 6. النشر والتشغيل (Deployment & Local Dev)
 
 ### التشغيل المحلي
 ```bash
@@ -147,30 +166,21 @@ npm run dev
 npm run engine:dev
 ```
 
-### نشر الخلفية على Railway
-1. اربط المستودع في Railway (يستخدم `railway.toml` و`Dockerfile` تلقائياً).
-2. أضف متغيرات `deploy/railway.env.example` في إعدادات Service Variables.
-3. تأكد من تفعيل Healthcheck على المسار `/health` (مضبوط مسبقاً في `railway.toml`).
-
-### نشر الواجهة على Vercel
-1. اربط المستودع في Vercel (`Next.js` framework preset).
-2. أضف متغيرات `deploy/vercel.env.example` في Environment Variables (بما فيها `ENGINE_URL` بعد نشر Railway).
-3. أنشئ النشر وتأكد من عمل `/api/health`.
-
 ---
 
-## 6. الاختبارات والتحقق (Verification)
+## 7. الاختبارات والتحقق واختبار الأداء التاريخي (Verification & Backtest)
 
 ```bash
 npm run typecheck   # التحقق الصارم من TypeScript
 npm run lint        # فحص ESLint
-npm test            # تشغيل جميع اختبارات Vitest (فلاتر Binance، التوقيع، ML، المخاطر، الأوامر، API)
+npm test            # تشغيل جميع اختبارات Vitest (المخاطر، ML، التنفيذ، إدارة الصفقات التكيفية، الأمان)
+npm run backtest    # تشغيل Historical Backtest + Walk-Forward Paper Replay على شموع Binance الفعلية
 npm run build       # بناء Next.js للإنتاج
 ```
 
 ---
 
-## 7. الضمانات الأمنية والتنفيذية
+## 8. الضمانات الأمنية والتنفيذية
 - **لا توجد أي بيانات وهمية أو أرصدة تجريبية أو محاكاة أرباح** في أي مسار.
 - يتم رفض أي مفتاح Binance مفعّل عليه صلاحية **السحب (`canWithdraw: true`)**.
 - جميع المفاتيح تُشفّر عبر `AES-256-GCM` ولا تُرجع أبداً من أي endpoint في المتصفح (يُعرض فقط `api_key_masked`).

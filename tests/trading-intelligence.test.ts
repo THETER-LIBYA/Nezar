@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { evaluateRiskAndCosts } from '@/engine/risk/risk-engine';
+import {
+  estimateRealCloseCost,
+  evaluateRiskAndCosts,
+  ExecutionCostCalibrator,
+} from '@/engine/risk/risk-engine';
 import { buildLiquidityMap } from '@/engine/strategy/liquidity-mapper';
 import { estimateWalkImpactBps, OrderFlowTracker } from '@/engine/strategy/orderflow';
 import { evaluateStrategies, shouldTriggerTimeStop } from '@/engine/strategy/strategies';
@@ -509,5 +513,36 @@ describe('Liquidity Harvest, Order Flow, Strategies & Risk Engine', () => {
       now,
     });
     expect(res.trigger).toBe(true);
+  });
+
+  it('calibrates adaptive slippage EMA and computes close costs without double-counting top-of-book spread', () => {
+    const calibrator = new ExecutionCostCalibrator();
+    const ema1 = calibrator.recordSlippage('SOLUSDT', 100, 100.05); // 5 bps
+    expect(ema1).toBeGreaterThan(1.0);
+    expect(calibrator.getExpectedSlippageBps('SOLUSDT')).toBe(ema1);
+
+    const book: OrderBookSnapshot = {
+      symbol: 'SOLUSDT',
+      lastUpdateId: 1,
+      synced: true,
+      bids: [{ price: 99.99, qty: 1000 }],
+      asks: [{ price: 100.01, qty: 1000 }],
+      bestBid: 99.99,
+      bestAsk: 100.01,
+      midPrice: 100.0,
+      spreadBps: 2.0,
+      updatedAt: Date.now(),
+    };
+    const closeCost = estimateRealCloseCost({
+      direction: 'LONG',
+      remainingNotional: 500,
+      takerCommissionRate: 0.0005,
+      book,
+      adaptiveSlippageBps: 1.0,
+    });
+    expect(closeCost.exitFee).toBeCloseTo(0.25, 4);
+    expect(closeCost.halfSpreadCost).toBeCloseTo(0.05, 4);
+    expect(closeCost.walkImpactCost).toBeCloseTo(0, 4); // Full fill at top bid -> zero extra walk impact beyond half-spread!
+    expect(closeCost.totalCloseCostBps).toBeCloseTo(7.0, 1); // 5 bps fee + 1 bps half spread + 1 bps slippage
   });
 });

@@ -25,6 +25,89 @@ export interface RiskContext {
   lastMarketUpdateAt: number;
   userStreamConnected: boolean;
   hasActiveOrderForSymbol: boolean;
+  adaptiveSlippageBps?: number;
+}
+
+export class ExecutionCostCalibrator {
+  private readonly slippageEmaBps = new Map<string, number>();
+
+  public recordSlippage(symbol: string, expectedPrice: number, actualFillPrice: number): number {
+    if (expectedPrice <= 0 || actualFillPrice <= 0) return this.getExpectedSlippageBps(symbol);
+    const realizedBps = Math.min(25, Math.max(0.2, Math.abs((actualFillPrice - expectedPrice) / expectedPrice) * 10000));
+    const prev = this.slippageEmaBps.get(symbol) ?? 1.0;
+    const next = Number((0.25 * realizedBps + 0.75 * prev).toFixed(3));
+    this.slippageEmaBps.set(symbol, next);
+    return next;
+  }
+
+  public getExpectedSlippageBps(symbol: string): number {
+    return this.slippageEmaBps.get(symbol) ?? 1.0;
+  }
+}
+
+export function estimateRealCloseCost(params: {
+  direction: 'LONG' | 'SHORT';
+  remainingNotional: number;
+  takerCommissionRate: number;
+  book: OrderBookSnapshot | null;
+  fundingRate?: number;
+  nextFundingTime?: number;
+  adaptiveSlippageBps?: number;
+  now?: number;
+}): {
+  exitFee: number;
+  halfSpreadCost: number;
+  walkImpactCost: number;
+  slippageDriftCost: number;
+  fundingCost: number;
+  totalCloseCostUsdt: number;
+  totalCloseCostBps: number;
+} {
+  const { remainingNotional, takerCommissionRate, book, direction } = params;
+  if (remainingNotional <= 0) {
+    return {
+      exitFee: 0,
+      halfSpreadCost: 0,
+      walkImpactCost: 0,
+      slippageDriftCost: 0,
+      fundingCost: 0,
+      totalCloseCostUsdt: 0,
+      totalCloseCostBps: 0,
+    };
+  }
+  const now = params.now ?? Date.now();
+  const exitFee = remainingNotional * takerCommissionRate;
+  const spreadBps = book && book.synced ? Math.max(0, book.spreadBps) : 2.0;
+  const halfSpreadCost = remainingNotional * (spreadBps / 2 / 10000);
+
+  let incrementalImpactBps = 0.5;
+  if (book && book.synced && book.midPrice > 0) {
+    // Closing LONG sells into bids; closing SHORT buys into asks
+    const exitSideBook = direction === 'LONG' ? book.bids : book.asks;
+    const rawWalkBps = estimateWalkImpactBps(exitSideBook, book.midPrice, remainingNotional);
+    incrementalImpactBps = Math.max(0, rawWalkBps - spreadBps / 2);
+  }
+  const walkImpactCost = remainingNotional * (incrementalImpactBps / 10000);
+  const slippageDriftCost = remainingNotional * ((params.adaptiveSlippageBps ?? 1.0) / 10000);
+
+  let fundingCost = 0;
+  if (params.nextFundingTime && params.nextFundingTime > 0 && params.nextFundingTime - now <= 15 * 60_000) {
+    const rate = params.fundingRate ?? 0;
+    const pays = (direction === 'LONG' && rate > 0) || (direction === 'SHORT' && rate < 0);
+    if (pays) fundingCost = remainingNotional * Math.abs(rate);
+  }
+
+  const totalCloseCostUsdt = exitFee + halfSpreadCost + walkImpactCost + slippageDriftCost + fundingCost;
+  const totalCloseCostBps = (totalCloseCostUsdt / remainingNotional) * 10000;
+  return {
+    exitFee,
+    halfSpreadCost,
+    walkImpactCost,
+    slippageDriftCost,
+    fundingCost,
+    totalCloseCostUsdt,
+    totalCloseCostBps,
+  };
 }
 
 export function evaluateRiskAndCosts(
@@ -189,15 +272,15 @@ export function evaluateRiskAndCosts(
   // 5. Execution Cost Model (NO double-counting spread and slippage)
   const estimatedEntryFee = positionNotional * entryFeeRate;
   const estimatedExitFee = positionNotional * exitFeeRate;
-  // Half-spread incurred on market crossing entry; exit TP limit avoids spread, SL pays half-spread
-  const bidAskSpreadCost = positionNotional * halfSpreadRate;
+  // Entry market order pays half-spread; exit SL/adaptive market pays half-spread (1.0x spread total across round trip)
+  const bidAskSpreadCost = positionNotional * (halfSpreadRate * 2);
 
   // Depth-walk market impact BEYOND top-of-book mid (minus half-spread already counted above)
   const sideBook = signal.direction === 'LONG' ? book.asks : book.bids;
   const rawWalkImpactBps = estimateWalkImpactBps(sideBook, book.midPrice, positionNotional);
   const incrementalImpactBps = Math.max(0, rawWalkImpactBps - book.spreadBps / 2);
   const marketImpactCost = positionNotional * (incrementalImpactBps / 10000);
-  const expectedSlippageCost = positionNotional * 0.0001; // 1 bps latency drift buffer
+  const expectedSlippageCost = positionNotional * ((ctx.adaptiveSlippageBps ?? 1.0) / 10000);
 
   // Funding cost if within 15 minutes of next funding settlement and paying side
   let estimatedFundingCost = 0;
@@ -225,6 +308,15 @@ export function evaluateRiskAndCosts(
   const grossRiskLoss = positionNotional * stopDistancePct;
   const netExpectedProfit = grossExpectedProfit - totalEstimatedCost;
   const netLossAtStop = grossRiskLoss + totalEstimatedCost;
+
+  // Hard ceiling: net worst-case loss including fees/slippage must stay within risk budget tolerance (1.2x)
+  const maxAllowedNetRisk = Math.max(riskBudgetUsdt * 1.2, spec.minNotional * 0.02);
+  if (netLossAtStop > maxAllowedNetRisk) {
+    return reject(
+      `Net post-cost risk ${netLossAtStop.toFixed(3)} USDT exceeds risk budget limit ${maxAllowedNetRisk.toFixed(3)} USDT.`
+    );
+  }
+
   const netRiskReward = netLossAtStop > 0 ? netExpectedProfit / netLossAtStop : 0;
 
   if (netExpectedProfit <= 0 || netRiskReward < ctx.settings.minNetRr) {

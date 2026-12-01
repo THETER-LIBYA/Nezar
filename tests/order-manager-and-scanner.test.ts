@@ -218,9 +218,23 @@ describe('UniverseScanner & OrderExecutionManager Lifecycles', () => {
         executedQty: '10',
         avgPrice: '100',
       })),
+      cancelOrder: vi.fn(async () => undefined),
       cancelAllOpenOrders: vi.fn(async () => undefined),
       getPositionRisk: vi.fn(async () => []),
-      getOpenOrders: vi.fn(async () => []),
+      getOpenOrders: vi.fn(async () => [
+        {
+          orderId: 1002,
+          clientOrderId: 'NQS_22222222222222_SL',
+          symbol: 'SOLUSDT',
+          side: 'SELL',
+          type: 'STOP_MARKET',
+          origQty: 10,
+          stopPrice: 99,
+          price: 0,
+          status: 'NEW',
+          reduceOnly: true,
+        },
+      ]),
     } as unknown as BinanceFuturesRestClient;
 
     const manager = new OrderExecutionManager(mockRest);
@@ -269,7 +283,7 @@ describe('UniverseScanner & OrderExecutionManager Lifecycles', () => {
       spec
     );
 
-    expect(mockRest.cancelAllOpenOrders).toHaveBeenCalledWith('SOLUSDT');
+    expect(mockRest.cancelOrder).toHaveBeenCalledWith('SOLUSDT', 'NQS_22222222222222_SL');
     const newOrders = placedOrders.slice(prevCount);
     expect(newOrders.some((o) => String(o.newClientOrderId).endsWith('_BESL'))).toBe(true);
     expect(newOrders.some((o) => String(o.newClientOrderId).endsWith('_TP2'))).toBe(true);

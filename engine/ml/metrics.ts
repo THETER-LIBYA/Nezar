@@ -1,3 +1,5 @@
+import { CANONICAL_ENGINE_SETTINGS } from '../config/defaults';
+
 export interface ClassificationReport {
   accuracy: number;
   precision: number;
@@ -15,7 +17,7 @@ export function computeClassificationMetrics(
   yTrue: number[],
   yProb: number[],
   realizedReturnsR: number[],
-  threshold = 0.55
+  threshold = CANONICAL_ENGINE_SETTINGS.minMlProbability
 ): ClassificationReport {
   const n = yTrue.length;
   if (n === 0) {

@@ -195,7 +195,8 @@ function evaluateLiquidityReversal(
         wickToRange >= 0.35 &&
         wickToAtr >= 0.45 &&
         volRatio >= 1.15 &&
-        (orderflow.tradeImbalance < -0.05 || orderflow.absorptionScore > 0.35)
+        (orderflow.tradeImbalance < -0.05 ||
+          (orderflow.absorptionScore > 0.35 && orderflow.absorptionBias !== 'BULLISH_ABSORPTION'))
       ) {
         const entryPrice = last.close;
         const stopPrice = Math.max(last.high, prev.high) + Math.max(atr * 0.35, spec.tickSize * 3);
@@ -282,7 +283,8 @@ function evaluateLiquidityReversal(
         wickToRange >= 0.35 &&
         wickToAtr >= 0.45 &&
         volRatio >= 1.15 &&
-        (orderflow.tradeImbalance > 0.05 || orderflow.absorptionScore > 0.35)
+        (orderflow.tradeImbalance > 0.05 ||
+          (orderflow.absorptionScore > 0.35 && orderflow.absorptionBias !== 'BEARISH_ABSORPTION'))
       ) {
         const entryPrice = last.close;
         const stopPrice = Math.min(last.low, prev.low) - Math.max(atr * 0.35, spec.tickSize * 3);

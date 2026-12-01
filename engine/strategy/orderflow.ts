@@ -7,7 +7,10 @@ import type {
 
 export class OrderFlowTracker {
   private tradesBySymbol = new Map<string, AggTradeEvent[]>();
-  private prevDepthBySymbol = new Map<string, { bidNotional: number; askNotional: number }>();
+  private depthHistoryBySymbol = new Map<
+    string,
+    Array<{ ts: number; bidNotional: number; askNotional: number; spreadBps: number }>
+  >();
 
   public recordAggTrade(trade: AggTradeEvent): void {
     const arr = this.tradesBySymbol.get(trade.symbol) ?? [];
@@ -34,10 +37,14 @@ export class OrderFlowTracker {
 
     let aggressiveBuyVolume = 0;
     let aggressiveSellVolume = 0;
+    let recent5sVolume = 0;
     const notionals: number[] = [];
 
     for (const t of trades) {
       notionals.push(t.notional);
+      if (now - t.timestamp <= 5_000) {
+        recent5sVolume += t.notional;
+      }
       if (t.isBuyerMaker) {
         // Buyer was maker -> taker was seller -> aggressive sell
         aggressiveSellVolume += t.notional;
@@ -60,18 +67,28 @@ export class OrderFlowTracker {
       largeTradesCount = notionals.filter((n) => n >= threshold).length;
     }
 
-    // Price response to aggressive volume (absorption check)
+    // Directional Absorption check: heavy aggressive flow on one side with minimal price response
     let priceResponseRatio = 0;
     let absorptionScore = 0;
+    let absorptionBias: 'BULLISH_ABSORPTION' | 'BEARISH_ABSORPTION' | 'NONE' = 'NONE';
     if (trades.length >= 4 && totalVol > 0) {
       const firstPrice = trades[0].price;
       const lastPrice = trades[trades.length - 1].price;
-      const pctMove = firstPrice > 0 ? Math.abs(lastPrice - firstPrice) / firstPrice : 0;
+      const signedMove = firstPrice > 0 ? (lastPrice - firstPrice) / firstPrice : 0;
+      const pctMove = Math.abs(signedMove);
       const netImbalanceAbs = Math.abs(volumeDelta);
-      // High aggressive imbalance with tiny net price displacement -> absorption
       priceResponseRatio = netImbalanceAbs > 0 ? (pctMove * 10000) / (netImbalanceAbs / 10000) : 0;
-      if (Math.abs(tradeImbalance) > 0.25 && pctMove < 0.0008 && totalVol > 20_000) {
-        absorptionScore = Math.min(1, Math.abs(tradeImbalance) * 1.5);
+
+      if (Math.abs(tradeImbalance) > 0.22 && pctMove < 0.0012 && totalVol > 15_000) {
+        const flatness = Math.max(0, 1 - pctMove / 0.0012);
+        absorptionScore = Number(Math.min(1, Math.abs(tradeImbalance) * (0.9 + 0.6 * flatness)).toFixed(4));
+        if (tradeImbalance < -0.22 && signedMove >= -0.0005) {
+          // Heavy aggressive selling failed to push price down -> passive bid absorption
+          absorptionBias = 'BULLISH_ABSORPTION';
+        } else if (tradeImbalance > 0.22 && signedMove <= 0.0005) {
+          // Heavy aggressive buying failed to lift price -> passive ask absorption
+          absorptionBias = 'BEARISH_ABSORPTION';
+        }
       }
     }
 
@@ -103,17 +120,36 @@ export class OrderFlowTracker {
           ? (bidDepthNotional - askDepthNotional) / (bidDepthNotional + askDepthNotional)
           : 0;
 
-      const prev = this.prevDepthBySymbol.get(symbol);
+      const hist = this.depthHistoryBySymbol.get(symbol) ?? [];
       const totalDepth = bidDepthNotional + askDepthNotional;
-      if (prev && prev.bidNotional + prev.askNotional > 0) {
-        const prevTotal = prev.bidNotional + prev.askNotional;
-        depthChangeRatio = (totalDepth - prevTotal) / prevTotal;
-        // > 45% sudden depth drop in top 20 levels
-        if (depthChangeRatio < -0.45) {
-          suddenLiquidityRemoval = true;
+      if (hist.length >= 1) {
+        const medianTotal = medianOf(hist.map((h) => h.bidNotional + h.askNotional));
+        const medianBid = medianOf(hist.map((h) => h.bidNotional));
+        const medianAsk = medianOf(hist.map((h) => h.askNotional));
+        const medianSpread = medianOf(hist.map((h) => h.spreadBps));
+
+        if (medianTotal > 0) {
+          depthChangeRatio = (totalDepth - medianTotal) / medianTotal;
+          const bidDropRatio = medianBid > 0 ? (bidDepthNotional - medianBid) / medianBid : 0;
+          const askDropRatio = medianAsk > 0 ? (askDepthNotional - medianAsk) / medianAsk : 0;
+          const droppedNotional = Math.max(0, medianTotal - totalDepth);
+
+          // Distinguish true cancellation-based liquidity removal from normal fills or minor book churn:
+          // Require >45% total drop OR >55% asymmetric side drop AND not explained by executed volume
+          const unexplainedByFills = droppedNotional > 0 && recent5sVolume < droppedNotional * 0.35;
+          const sharpAsymmetricPull =
+            (bidDropRatio < -0.55 || askDropRatio < -0.55) &&
+            (spreadBps > Math.max(medianSpread * 1.25, 1.0) || unexplainedByFills);
+
+          if ((depthChangeRatio < -0.45 && unexplainedByFills) || sharpAsymmetricPull) {
+            suddenLiquidityRemoval = true;
+          }
         }
       }
-      this.prevDepthBySymbol.set(symbol, { bidNotional: bidDepthNotional, askNotional: askDepthNotional });
+
+      hist.push({ ts: now, bidNotional: bidDepthNotional, askNotional: askDepthNotional, spreadBps });
+      if (hist.length > 10) hist.shift();
+      this.depthHistoryBySymbol.set(symbol, hist);
 
       bidWalls = detectWalls(l20Bids);
       askWalls = detectWalls(l20Asks);
@@ -125,6 +161,7 @@ export class OrderFlowTracker {
     return {
       symbol,
       windowMs,
+      dataSource: 'LIVE_L2_AGGTRADE',
       aggressiveBuyVolume,
       aggressiveSellVolume,
       volumeDelta,
@@ -140,11 +177,19 @@ export class OrderFlowTracker {
       suddenLiquidityRemoval,
       largeTradesCount,
       absorptionScore,
+      absorptionBias,
       marketImpactBpsPer10k,
       priceResponseRatio,
       capturedAt: now,
     };
   }
+}
+
+function medianOf(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
 }
 
 function detectWalls(levels: OrderBookLevel[]): OrderBookLevel[] {
