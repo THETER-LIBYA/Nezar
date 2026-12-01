@@ -19,6 +19,7 @@ import { POST as controlEngine } from '@/app/api/engine/control/route';
 import { POST as saveSettings } from '@/app/api/settings/route';
 import { POST as pushAction } from '@/app/api/push/route';
 import { POST as mlAction } from '@/app/api/ml/route';
+import { NizarQuantEngine } from '@/engine/index';
 
 describe('Next.js App Router API Route Security & Validation', () => {
   const originalFetch = globalThis.fetch;
@@ -273,5 +274,89 @@ describe('Next.js App Router API Route Security & Validation', () => {
       })
     );
     expect(insufficientMl.status).toBe(400);
+  });
+
+  it('Railway Control HTTP server exempts only GET /health without leaking secrets while enforcing ENGINE_API_KEY on all protected endpoints', async () => {
+    const prevKey = process.env.ENGINE_API_KEY;
+    process.env.ENGINE_API_KEY = 'railway-test-secret-key';
+    const engine = new NizarQuantEngine();
+    const server = engine.startControlHttpServer(0);
+
+    try {
+      await new Promise<void>((resolve) => {
+        if (server.listening) resolve();
+        else server.once('listening', () => resolve());
+      });
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') throw new Error('Expected numeric port');
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+      // 1. GET /health, GET /health/, and GET /health?probe=1 succeed without Authorization
+      for (const path of ['/health', '/health/', '/health?probe=railway']) {
+        const resp = await originalFetch(`${baseUrl}${path}`);
+        expect(resp.status).toBe(200);
+        const json = (await resp.json()) as Record<string, unknown>;
+        expect(json.ok).toBe(true);
+        expect(json.status).toBe('ok');
+        expect(json.state).toBe('INITIALIZING');
+        expect(json.isReadyToTrade).toBe(false);
+        expect(typeof json.timestamp).toBe('string');
+        // Ensure zero sensitive internal fields or credentials are exposed
+        expect(json).not.toHaveProperty('instanceId');
+        expect(json).not.toHaveProperty('account');
+        expect(json).not.toHaveProperty('apiKey');
+        expect(json).not.toHaveProperty('apiSecret');
+        expect(json).not.toHaveProperty('totalWalletBalance');
+      }
+
+      // 2. Non-GET /health and all trading/config/state endpoints reject missing or wrong Bearer token
+      const postHealthUnauth = await originalFetch(`${baseUrl}/health`, { method: 'POST' });
+      expect(postHealthUnauth.status).toBe(401);
+      expect(await postHealthUnauth.json()).toEqual({ error: 'Unauthorized' });
+
+      for (const reqSpec of [
+        { path: '/state', method: 'GET' },
+        { path: '/state?detail=1', method: 'GET' },
+        { path: '/control', method: 'POST', body: JSON.stringify({ action: 'STOP_TRADING' }) },
+        { path: '/unknown', method: 'GET' },
+      ]) {
+        const unauth = await originalFetch(`${baseUrl}${reqSpec.path}`, {
+          method: reqSpec.method,
+          body: reqSpec.body,
+        });
+        expect(unauth.status).toBe(401);
+        expect(await unauth.json()).toEqual({ error: 'Unauthorized' });
+
+        const wrongToken = await originalFetch(`${baseUrl}${reqSpec.path}`, {
+          method: reqSpec.method,
+          headers: { Authorization: 'Bearer wrong-token' },
+          body: reqSpec.body,
+        });
+        expect(wrongToken.status).toBe(401);
+      }
+
+      // 3. Valid Bearer token grants access to /state and /control
+      const stateAuthed = await originalFetch(`${baseUrl}/state`, {
+        headers: { Authorization: 'Bearer railway-test-secret-key' },
+      });
+      expect(stateAuthed.status).toBe(200);
+      const stateJson = (await stateAuthed.json()) as { state?: string; readiness?: { isReadyToTrade: boolean } };
+      expect(stateJson.state).toBe('INITIALIZING');
+      expect(stateJson.readiness?.isReadyToTrade).toBe(false);
+
+      const startAuthed = await originalFetch(`${baseUrl}/control`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer railway-test-secret-key',
+        },
+        body: JSON.stringify({ action: 'START_TRADING' }),
+      });
+      expect(startAuthed.status).toBe(409); // Authenticated, blocked cleanly by readiness gate
+    } finally {
+      await engine.shutdown();
+      if (prevKey === undefined) delete process.env.ENGINE_API_KEY;
+      else process.env.ENGINE_API_KEY = prevKey;
+    }
   });
 });

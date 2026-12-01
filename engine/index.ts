@@ -157,6 +157,10 @@ export class NizarQuantEngine {
       instanceId: this.instanceId,
     });
 
+    // Bind HTTP control/health server immediately so Railway /health responds 200
+    // with state='INITIALIZING' and isReadyToTrade=false while warm-up runs.
+    this.startControlHttpServer();
+
     await this.loadSettingsAndCredentialsFromSupabase();
     await this.loadActiveMLModel();
     await this.bootstrapExchangeAndAccount();
@@ -191,7 +195,6 @@ export class NizarQuantEngine {
     }, 6 * 60 * 60 * 1000);
 
     this.syncDerivedEngineState();
-    this.startControlHttpServer();
     await this.persistHeartbeat();
   }
 
@@ -1042,36 +1045,62 @@ export class NizarQuantEngine {
     );
   }
 
-  private startControlHttpServer(): void {
-    const port = Number(process.env.ENGINE_PORT || process.env.PORT || 4000);
-    const engineKey = process.env.ENGINE_API_KEY?.trim();
+  private isAuthorizedBearer(authHeader: string | undefined, expectedKey: string): boolean {
+    if (!expectedKey || !authHeader) return false;
+    const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+    if (!match) return false;
+    const provided = match[1].trim();
+    if (!provided) return false;
+    const providedDigest = crypto.createHash('sha256').update(provided).digest();
+    const expectedDigest = crypto.createHash('sha256').update(expectedKey).digest();
+    return crypto.timingSafeEqual(providedDigest, expectedDigest);
+  }
+
+  public startControlHttpServer(portOverride?: number): http.Server {
+    if (this.httpServer) return this.httpServer;
+
+    const port = portOverride ?? Number(process.env.ENGINE_PORT || process.env.PORT || 4000);
 
     this.httpServer = http.createServer(async (req, res) => {
       res.setHeader('Content-Type', 'application/json');
+      res.setHeader('Cache-Control', 'no-store');
 
-      if (req.url === '/health') {
+      const method = (req.method ?? 'GET').toUpperCase();
+      const rawUrl = req.url ?? '/';
+      let pathname = '/';
+      try {
+        pathname = new URL(rawUrl, 'http://127.0.0.1').pathname;
+      } catch {
+        pathname = rawUrl.split('?')[0] || '/';
+      }
+      const normalizedPath = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
+
+      // Exempt ONLY GET /health from ENGINE_API_KEY authentication for Railway healthchecks.
+      // Service health (`ok: true`) is strictly separate from trading readiness (`isReadyToTrade`).
+      if (method === 'GET' && normalizedPath === '/health') {
         const readiness = this.evaluateReadiness();
         res.statusCode = 200;
         res.end(
           JSON.stringify({
             ok: true,
-            instanceId: this.instanceId,
+            status: 'ok',
             state: this.state,
             isReadyToTrade: readiness.isReadyToTrade,
-            wsMarket: this.wsManager.isMarketConnected(),
-            wsUser: this.wsManager.isUserConnected(),
+            timestamp: new Date().toISOString(),
           })
         );
         return;
       }
 
-      if (engineKey && req.headers.authorization !== `Bearer ${engineKey}`) {
+      const engineKey = process.env.ENGINE_API_KEY?.trim() ?? '';
+      const requireAuth = Boolean(engineKey) || process.env.NODE_ENV === 'production';
+      if (requireAuth && !this.isAuthorizedBearer(req.headers.authorization, engineKey)) {
         res.statusCode = 401;
         res.end(JSON.stringify({ error: 'Unauthorized' }));
         return;
       }
 
-      if (req.url === '/state' && req.method === 'GET') {
+      if (normalizedPath === '/state' && method === 'GET') {
         const readiness = this.evaluateReadiness();
         const bestCand =
           this.bestSignal
@@ -1147,12 +1176,21 @@ export class NizarQuantEngine {
         return;
       }
 
-      if (req.url === '/control' && req.method === 'POST') {
+      if (normalizedPath === '/control' && method === 'POST') {
         let body = '';
-        req.on('data', (chunk) => {
-          body += chunk;
+        let tooLarge = false;
+        req.on('data', (chunk: Buffer | string) => {
+          if (tooLarge) return;
+          body += chunk.toString();
+          if (Buffer.byteLength(body, 'utf8') > 64 * 1024) {
+            tooLarge = true;
+            res.statusCode = 413;
+            res.end(JSON.stringify({ error: 'Payload too large' }));
+            req.destroy();
+          }
         });
         req.on('end', async () => {
+          if (tooLarge) return;
           try {
             const parsed = JSON.parse(body || '{}') as { action?: string };
             if (parsed.action === 'RELOAD_CREDENTIALS') {
@@ -1228,8 +1266,11 @@ export class NizarQuantEngine {
     });
 
     this.httpServer.listen(port, '0.0.0.0', () => {
-      logEvent('INFO', 'engine', `Control HTTP server listening on port ${port}`);
+      const addr = this.httpServer?.address();
+      const listeningPort = typeof addr === 'object' && addr ? addr.port : port;
+      logEvent('INFO', 'engine', `Control HTTP server listening on port ${listeningPort}`);
     });
+    return this.httpServer;
   }
 
   public async shutdown(): Promise<void> {
