@@ -2,6 +2,11 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSupabaseServiceClient } from '@/lib/supabase/server';
 import { resolveServerBinanceClient } from '@/lib/server/binance-resolver';
+import {
+  buildEngineAuthDiagnosticMessage,
+  normalizeEngineSecret,
+  normalizeEngineUrl,
+} from '@/lib/server/engine-auth';
 import { dispatchNotification } from '@/engine/notifications/push-service';
 import crypto from 'node:crypto';
 
@@ -77,15 +82,17 @@ export async function POST(req: NextRequest) {
     }
 
     // Forward to Railway background engine if configured
-    const engineUrl = process.env.ENGINE_URL?.trim();
-    const engineApiKey = process.env.ENGINE_API_KEY?.trim();
+    const engineUrl = normalizeEngineUrl(process.env.ENGINE_URL);
+    const engineApiKey = normalizeEngineSecret(process.env.ENGINE_API_KEY);
     let engineForwarded = false;
+    let engineAuthError = false;
+    let engineWarning: string | undefined;
     let engineState: string | undefined;
     let engineReadiness: unknown;
 
     if (engineUrl) {
       try {
-        const resp = await fetch(`${engineUrl.replace(/\/+$/, '')}/control`, {
+        const resp = await fetch(`${engineUrl}/control`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -104,16 +111,29 @@ export async function POST(req: NextRequest) {
         engineState = engineJson.state;
         engineReadiness = engineJson.readiness;
 
-        if (action === 'START_TRADING' && !resp.ok) {
-          return NextResponse.json(
-            {
-              ok: false,
-              error: engineJson.error ?? 'المحرك الخلفي غير جاهز للتداول الحقيقي بعد.',
-              state: engineState,
-              readiness: engineReadiness,
-            },
-            { status: resp.status || 409 }
-          );
+        if (!resp.ok) {
+          const isAuthFailure =
+            resp.status === 401 ||
+            (resp.status === 403 && engineJson.error?.toLowerCase() === 'unauthorized');
+          if (isAuthFailure) {
+            engineAuthError = true;
+            engineWarning = buildEngineAuthDiagnosticMessage(Boolean(engineApiKey));
+          }
+          if (action === 'START_TRADING') {
+            return NextResponse.json(
+              {
+                ok: false,
+                error:
+                  engineWarning ??
+                  engineJson.error ??
+                  'المحرك الخلفي غير جاهز للتداول الحقيقي بعد.',
+                engineAuthError,
+                state: engineState,
+                readiness: engineReadiness,
+              },
+              { status: isAuthFailure ? 401 : resp.status || 409 }
+            );
+          }
         }
       } catch {
         engineForwarded = false;
@@ -169,6 +189,8 @@ export async function POST(req: NextRequest) {
       ok: true,
       action,
       engineForwarded,
+      engineAuthError,
+      warning: engineWarning,
       state: engineState,
       readiness: engineReadiness,
       emergencyClosedCount,

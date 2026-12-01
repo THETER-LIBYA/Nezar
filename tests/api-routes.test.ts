@@ -14,6 +14,7 @@ vi.mock('@/lib/server/binance-resolver', () => mockResolver);
 vi.mock('@/lib/supabase/server', () => mockSupabase);
 
 import { GET as getHealth } from '@/app/api/health/route';
+import { GET as getDashboard } from '@/app/api/dashboard/route';
 import { POST as verifyBinance } from '@/app/api/binance/verify/route';
 import { POST as controlEngine } from '@/app/api/engine/control/route';
 import { POST as saveSettings } from '@/app/api/settings/route';
@@ -425,8 +426,110 @@ describe('Next.js App Router API Route Security & Validation', () => {
         body: JSON.stringify({ action: 'START_TRADING' }),
       });
       expect(startAuthed.status).toBe(409); // Authenticated, blocked cleanly by readiness gate
+
+      // 4. Symmetric quote / Bearer prefix normalization still requires exact secret match
+      process.env.ENGINE_API_KEY = '  "Bearer railway-test-secret-key"  ';
+      const normalizedAuthed = await originalFetch(`${baseUrl}/state`, {
+        headers: { Authorization: 'Bearer railway-test-secret-key' },
+      });
+      expect(normalizedAuthed.status).toBe(200);
+
+      const normalizedRejected = await originalFetch(`${baseUrl}/state`, {
+        headers: { Authorization: 'Bearer wrong-token' },
+      });
+      expect(normalizedRejected.status).toBe(401);
     } finally {
       await engine.shutdown();
+      if (prevKey === undefined) delete process.env.ENGINE_API_KEY;
+      else process.env.ENGINE_API_KEY = prevKey;
+    }
+  });
+
+  it('POST /api/engine/control and GET /api/dashboard return clear non-secret Arabic diagnostics when Railway responds 401 Unauthorized', async () => {
+    const prevUrl = process.env.ENGINE_URL;
+    const prevKey = process.env.ENGINE_API_KEY;
+
+    try {
+      process.env.ENGINE_URL = '"https://engine.railway.test/"';
+      delete process.env.ENGINE_API_KEY;
+
+      mockResolver.resolveServerBinanceClient.mockResolvedValue({
+        client: {
+          hasCredentials: () => true,
+          verifyCredentialsAndPermissions: vi.fn(async () => ({
+            valid: true,
+            canTrade: true,
+            canWithdraw: false,
+          })),
+        },
+        source: 'supabase',
+        maskedKey: 'AbCd****WxYz',
+      });
+
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === 'https://engine.railway.test/control' || url === 'https://engine.railway.test/state') {
+          return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 });
+        }
+        return new Response(JSON.stringify({}), { status: 500 });
+      }) as typeof fetch;
+
+      // Case A: Vercel missing ENGINE_API_KEY
+      const missingKeyStart = await controlEngine(
+        new NextRequest('http://localhost/api/engine/control', {
+          method: 'POST',
+          body: JSON.stringify({ action: 'START_TRADING' }),
+        })
+      );
+      expect(missingKeyStart.status).toBe(401);
+      const missingKeyJson = await missingKeyStart.json();
+      expect(missingKeyJson.ok).toBe(false);
+      expect(missingKeyJson.engineAuthError).toBe(true);
+      expect(missingKeyJson.error).toContain('ENGINE_API_KEY');
+      expect(missingKeyJson.error).toContain('Vercel');
+
+      // Case B: Vercel has ENGINE_API_KEY, but Railway mismatches
+      process.env.ENGINE_API_KEY = '  "Bearer super-secret-should-never-leak"  ';
+      const mismatchStart = await controlEngine(
+        new NextRequest('http://localhost/api/engine/control', {
+          method: 'POST',
+          body: JSON.stringify({ action: 'START_TRADING' }),
+        })
+      );
+      expect(mismatchStart.status).toBe(401);
+      const mismatchJson = await mismatchStart.json();
+      expect(mismatchJson.ok).toBe(false);
+      expect(mismatchJson.engineAuthError).toBe(true);
+      expect(mismatchJson.error).toContain('401 Unauthorized');
+      expect(JSON.stringify(mismatchJson)).not.toContain('super-secret-should-never-leak');
+
+      // STOP_TRADING still succeeds gracefully while reporting engineAuthError warning
+      const stopMismatch = await controlEngine(
+        new NextRequest('http://localhost/api/engine/control', {
+          method: 'POST',
+          body: JSON.stringify({ action: 'STOP_TRADING' }),
+        })
+      );
+      expect(stopMismatch.status).toBe(200);
+      const stopJson = await stopMismatch.json();
+      expect(stopJson.ok).toBe(true);
+      expect(stopJson.engineForwarded).toBe(false);
+      expect(stopJson.engineAuthError).toBe(true);
+      expect(stopJson.warning).toContain('ENGINE_API_KEY');
+      expect(JSON.stringify(stopJson)).not.toContain('super-secret-should-never-leak');
+
+      // GET /api/dashboard exposes non-secret engineAuthError flag & message on 401 from /state
+      const dashResp = await getDashboard();
+      expect(dashResp.status).toBe(200);
+      const dashJson = await dashResp.json();
+      expect(dashJson.source).toBe('vercel_direct');
+      expect(dashJson.engineAuthError).toBe(true);
+      expect(dashJson.engineApiKeyConfigured).toBe(true);
+      expect(dashJson.engineAuthMessage).toContain('ENGINE_API_KEY');
+      expect(JSON.stringify(dashJson)).not.toContain('super-secret-should-never-leak');
+    } finally {
+      if (prevUrl === undefined) delete process.env.ENGINE_URL;
+      else process.env.ENGINE_URL = prevUrl;
       if (prevKey === undefined) delete process.env.ENGINE_API_KEY;
       else process.env.ENGINE_API_KEY = prevKey;
     }

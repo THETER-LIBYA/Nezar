@@ -1,6 +1,7 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { decryptSecret } from '@/lib/crypto/secrets';
+import { normalizeEngineSecret } from '@/lib/server/engine-auth';
 import { getSupabaseServiceClient } from '@/lib/supabase/server';
 import { SynchronizedOrderBook } from './binance/orderbook';
 import { BinanceFuturesRestClient } from './binance/rest-client';
@@ -1096,7 +1097,7 @@ export class NizarQuantEngine {
         return;
       }
 
-      const engineKey = process.env.ENGINE_API_KEY?.trim() ?? '';
+      const engineKey = normalizeEngineSecret(process.env.ENGINE_API_KEY);
       const requireAuth = Boolean(engineKey) || process.env.NODE_ENV === 'production';
       if (requireAuth && !this.isAuthorizedBearer(req.headers.authorization, engineKey)) {
         res.statusCode = 401;

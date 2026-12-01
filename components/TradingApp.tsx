@@ -119,9 +119,11 @@ export function TradingApp() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action }),
       });
-      const json = (await resp.json()) as { ok: boolean; error?: string };
+      const json = (await resp.json()) as { ok: boolean; error?: string; warning?: string };
       if (!json.ok) {
         setActionFeedback(json.error ?? 'تعذر تغيير حالة المحرك');
+      } else if (json.warning) {
+        setActionFeedback(json.warning);
       } else {
         setActionFeedback(
           action === 'START_TRADING'
@@ -256,9 +258,9 @@ export function TradingApp() {
         </p>
 
         {/* Action Feedback / Real Error Banner */}
-        {(actionFeedback || fetchError || data.account.error) && (
+        {(actionFeedback || fetchError || data.account.error || data.engineAuthMessage) && (
           <div className="mb-3 rounded-xl bg-slate-900/85 border border-cyan-500/30 px-3 py-2 text-xs text-slate-200 flex items-center justify-between gap-2">
-            <span>{actionFeedback || fetchError || data.account.error}</span>
+            <span>{actionFeedback || fetchError || data.engineAuthMessage || data.account.error}</span>
             <button
               type="button"
               onClick={() => {
@@ -425,6 +427,12 @@ export function TradingApp() {
                     {data.engineOnline ? 'يعمل بالخلفية' : 'وضع فحص Vercel'}
                   </span>
                 </div>
+                {data.engineAuthError && (
+                  <div className="rounded-lg bg-amber-500/15 border border-amber-400/40 px-2.5 py-2 text-[11px] text-amber-200 leading-relaxed">
+                    {data.engineAuthMessage ??
+                      'تعذر مصادقة Vercel مع محرك Railway: تأكد من تطابق ENGINE_API_KEY بين Vercel وRailway.'}
+                  </div>
+                )}
                 <div className="flex justify-between">
                   <span className="text-slate-400">حساب Binance:</span>
                   <span className={data.account.connected ? 'text-emerald-400' : 'text-rose-300'}>

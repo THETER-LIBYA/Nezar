@@ -1,6 +1,11 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseServiceClient } from '@/lib/supabase/server';
 import { resolveServerBinanceClient } from '@/lib/server/binance-resolver';
+import {
+  buildEngineAuthDiagnosticMessage,
+  normalizeEngineSecret,
+  normalizeEngineUrl,
+} from '@/lib/server/engine-auth';
 import { GradientBoostedClassifier } from '@/engine/ml/gbdt';
 import { vectorToArray } from '@/engine/ml/features';
 import { UniverseScanner } from '@/engine/scanner/universe-scanner';
@@ -13,20 +18,23 @@ export const dynamic = 'force-dynamic';
 
 export async function GET() {
   const supabase = getSupabaseServiceClient();
-  const engineUrl = process.env.ENGINE_URL?.trim();
-  const engineApiKey = process.env.ENGINE_API_KEY?.trim();
+  const engineUrl = normalizeEngineUrl(process.env.ENGINE_URL);
+  const engineApiKey = normalizeEngineSecret(process.env.ENGINE_API_KEY);
 
   // 1. Try Railway Background Engine live state first if configured
   let enginePayload: Record<string, unknown> | null = null;
+  let engineAuthError = false;
   if (engineUrl) {
     try {
-      const resp = await fetch(`${engineUrl.replace(/\/+$/, '')}/state`, {
+      const resp = await fetch(`${engineUrl}/state`, {
         headers: engineApiKey ? { Authorization: `Bearer ${engineApiKey}` } : {},
         cache: 'no-store',
         signal: AbortSignal.timeout(3500),
       });
       if (resp.ok) {
         enginePayload = (await resp.json()) as Record<string, unknown>;
+      } else if (resp.status === 401 || resp.status === 403) {
+        engineAuthError = true;
       }
     } catch {
       enginePayload = null;
@@ -114,6 +122,8 @@ export async function GET() {
     return NextResponse.json({
       source: 'railway_engine',
       engineOnline: true,
+      engineAuthError: false,
+      engineApiKeyConfigured: Boolean(engineApiKey),
       ...enginePayload,
       settings,
       tradeHistory: tradesRes?.data ?? [],
@@ -375,6 +385,7 @@ export async function GET() {
         },
         blockingReasons: [
           ...(!heartbeatFresh ? ['محرك Railway الخلفي غير متصل عبر ENGINE_URL'] : []),
+          ...(engineAuthError ? [buildEngineAuthDiagnosticMessage(Boolean(engineApiKey))] : []),
           ...(!account.connected ? ['حساب Binance غير مربوط'] : []),
           ...(!mlChampionLoaded ? ['نموذج التعلم الآلي غير مدرّب بعد'] : []),
         ],
@@ -396,6 +407,9 @@ export async function GET() {
   return NextResponse.json({
     source: 'vercel_direct',
     engineOnline: heartbeatFresh,
+    engineAuthError,
+    engineAuthMessage: engineAuthError ? buildEngineAuthDiagnosticMessage(Boolean(engineApiKey)) : undefined,
+    engineApiKeyConfigured: Boolean(engineApiKey),
     engineState: derivedState,
     readiness,
     binancePublicConnected,

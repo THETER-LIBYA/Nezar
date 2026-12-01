@@ -2,17 +2,19 @@ import { NextResponse } from 'next/server';
 import { isEncryptionConfigured } from '@/lib/crypto/secrets';
 import { isSupabaseServerConfigured } from '@/lib/supabase/server';
 import { resolveServerBinanceClient } from '@/lib/server/binance-resolver';
+import { normalizeEngineSecret, normalizeEngineUrl } from '@/lib/server/engine-auth';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET() {
-  const engineUrl = process.env.ENGINE_URL?.trim();
+  const engineUrl = normalizeEngineUrl(process.env.ENGINE_URL);
+  const engineApiKeyConfigured = Boolean(normalizeEngineSecret(process.env.ENGINE_API_KEY));
   let engineHealthy = false;
   let engineState: string | null = null;
 
   if (engineUrl) {
     try {
-      const resp = await fetch(`${engineUrl.replace(/\/+$/, '')}/health`, {
+      const resp = await fetch(`${engineUrl}/health`, {
         cache: 'no-store',
         signal: AbortSignal.timeout(3000),
       });
@@ -44,6 +46,7 @@ export async function GET() {
       binanceCredentialsSource: resolved.source,
       binanceCredentialsConfigured: resolved.client.hasCredentials(),
       engineUrlConfigured: Boolean(engineUrl),
+      engineApiKeyConfigured,
       vapidConfigured: Boolean(process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY),
     },
     connectivity: {

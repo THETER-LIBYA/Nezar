@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { encryptSecret, isEncryptionConfigured, maskApiKey } from '@/lib/crypto/secrets';
 import { getSupabaseServiceClient } from '@/lib/supabase/server';
 import { BinanceFuturesRestClient } from '@/engine/binance/rest-client';
+import { normalizeEngineSecret, normalizeEngineUrl } from '@/lib/server/engine-auth';
 
 const VerifySchema = z.object({
   apiKey: z.string().min(10).max(128),
@@ -121,11 +122,11 @@ export async function POST(req: NextRequest) {
     }
 
     let engineReloaded = false;
-    const engineUrl = process.env.ENGINE_URL?.trim();
-    const engineApiKey = process.env.ENGINE_API_KEY?.trim();
+    const engineUrl = normalizeEngineUrl(process.env.ENGINE_URL);
+    const engineApiKey = normalizeEngineSecret(process.env.ENGINE_API_KEY);
     if (savedToSupabase && engineUrl) {
       try {
-        const reloadResp = await fetch(`${engineUrl.replace(/\/+$/, '')}/control`, {
+        const reloadResp = await fetch(`${engineUrl}/control`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',

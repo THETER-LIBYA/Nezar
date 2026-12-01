@@ -154,6 +154,9 @@ export interface DashboardMLModel {
 export interface DashboardData {
   source: string;
   engineOnline: boolean;
+  engineAuthError?: boolean;
+  engineAuthMessage?: string;
+  engineApiKeyConfigured?: boolean;
   engineState: string;
   readiness?: DashboardReadinessReport;
   binancePublicConnected?: boolean;
