@@ -80,26 +80,51 @@ export async function POST(req: NextRequest) {
         const encKey = encryptSecret(apiKey);
         const encSecret = encryptSecret(apiSecret);
 
-        const { data: accountRow } = await supabase
+        const accountPayload = {
+          exchange_id: 'binance',
+          account_label: 'primary',
+          can_trade: verification.canTrade,
+          can_withdraw: verification.canWithdraw,
+          fee_tier: verification.feeTier,
+          total_wallet_balance: verification.totalWalletBalance,
+          available_balance: verification.availableBalance,
+          last_synced_at: new Date().toISOString(),
+        };
+
+        let { data: accountRow, error: acctErr } = await supabase
           .from('accounts')
-          .upsert(
-            {
-              account_label: 'primary',
-              can_trade: verification.canTrade,
-              can_withdraw: verification.canWithdraw,
-              fee_tier: verification.feeTier,
-              total_wallet_balance: verification.totalWalletBalance,
-              available_balance: verification.availableBalance,
-              last_synced_at: new Date().toISOString(),
-            },
-            { onConflict: 'account_label' }
-          )
+          .upsert(accountPayload, { onConflict: 'exchange_id,account_label' })
           .select('id')
           .single();
 
-        await supabase.from('exchange_connections').update({ is_active: false }).eq('is_active', true);
+        if (acctErr) {
+          const legacyPayload = {
+            account_label: 'primary',
+            can_trade: verification.canTrade,
+            can_withdraw: verification.canWithdraw,
+            fee_tier: verification.feeTier,
+            total_wallet_balance: verification.totalWalletBalance,
+            available_balance: verification.availableBalance,
+            last_synced_at: new Date().toISOString(),
+          };
+          const fallback = await supabase
+            .from('accounts')
+            .upsert(legacyPayload, { onConflict: 'account_label' })
+            .select('id')
+            .single();
+          accountRow = fallback.data;
+        }
+
+        const deact = await supabase
+          .from('exchange_connections')
+          .update({ is_active: false })
+          .eq('exchange_id', 'binance');
+        if (deact.error) {
+          await supabase.from('exchange_connections').update({ is_active: false }).eq('is_active', true);
+        }
 
         const { error: insertErr } = await supabase.from('exchange_connections').insert({
+          exchange_id: 'binance',
           account_id: accountRow?.id ?? null,
           api_key_masked: masked,
           api_key_encrypted: encKey,

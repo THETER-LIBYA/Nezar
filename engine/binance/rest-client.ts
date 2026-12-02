@@ -3,6 +3,8 @@ import type {
   AccountSnapshot,
   Candle,
   ContractSpec,
+  ExchangeCapabilities,
+  ExchangeId,
   LeverageBracket,
   OpenPositionState,
   OrderBookLevel,
@@ -58,12 +60,14 @@ interface RawSymbolInfo {
 }
 
 export class BinanceFuturesRestClient {
+  public readonly exchangeId: ExchangeId = 'binance';
   private readonly baseUrl: string;
   private readonly recvWindow: number;
   private apiKey: string;
   private apiSecret: string;
   private timeOffsetMs = 0;
   private lastTimeSyncAt = 0;
+  private lastCapabilities: ExchangeCapabilities | null = null;
   private cachedRestrictions: {
     data: {
       available: boolean;
@@ -296,11 +300,13 @@ export class BinanceFuturesRestClient {
       const stepSizeStr = lotFilter?.stepSize ?? '0.001';
 
       specs.set(sym.symbol, {
+        exchangeId: 'binance',
         symbol: sym.symbol,
         baseAsset: sym.baseAsset,
         quoteAsset: sym.quoteAsset,
         contractType: sym.contractType,
         status: sym.status,
+        contractSize: 1,
         pricePrecision: sym.pricePrecision,
         quantityPrecision: sym.quantityPrecision,
         tickSize: Number(tickSizeStr),
@@ -684,6 +690,22 @@ export class BinanceFuturesRestClient {
         };
       }
 
+      const caps: ExchangeCapabilities = {
+        exchangeId: 'binance',
+        restMarketReady: true,
+        accountReadReady: apiReadingEnabled,
+        futuresTradingVerified: canTrade,
+        executionSupported: canTrade && !apiWithdrawalsEnabled,
+        withdrawDisabled: !apiWithdrawalsEnabled,
+        positionMode: 'ONE_WAY',
+        supportedOrderTypes: ['MARKET', 'LIMIT', 'STOP_MARKET', 'TAKE_PROFIT_MARKET'],
+        supportsAttachSlTp: false,
+        supportsStandaloneStopOrders: true,
+        feeRatesAvailable: true,
+        probedAt: Date.now(),
+      };
+      this.lastCapabilities = caps;
+
       return {
         valid: true,
         canTrade: true,
@@ -707,6 +729,51 @@ export class BinanceFuturesRestClient {
         error: message,
       };
     }
+  }
+
+  public getCapabilities(): ExchangeCapabilities | null {
+    return this.lastCapabilities;
+  }
+
+  public async probeCapabilities(): Promise<ExchangeCapabilities> {
+    if (!this.hasCredentials()) {
+      const caps: ExchangeCapabilities = {
+        exchangeId: 'binance',
+        restMarketReady: true,
+        accountReadReady: false,
+        futuresTradingVerified: false,
+        executionSupported: false,
+        withdrawDisabled: true,
+        positionMode: 'ONE_WAY',
+        supportedOrderTypes: ['MARKET', 'LIMIT', 'STOP_MARKET', 'TAKE_PROFIT_MARKET'],
+        supportsAttachSlTp: false,
+        supportsStandaloneStopOrders: true,
+        feeRatesAvailable: false,
+        diagnosticNote: 'Public scanner mode (credentials not configured)',
+        probedAt: Date.now(),
+      };
+      this.lastCapabilities = caps;
+      return caps;
+    }
+    const verify = await this.verifyCredentialsAndPermissions();
+    if (this.lastCapabilities) return this.lastCapabilities;
+    const caps: ExchangeCapabilities = {
+      exchangeId: 'binance',
+      restMarketReady: verify.valid,
+      accountReadReady: verify.valid,
+      futuresTradingVerified: verify.canTrade,
+      executionSupported: verify.valid && verify.canTrade && !verify.canWithdraw,
+      withdrawDisabled: !verify.canWithdraw,
+      positionMode: 'ONE_WAY',
+      supportedOrderTypes: ['MARKET', 'LIMIT', 'STOP_MARKET', 'TAKE_PROFIT_MARKET'],
+      supportsAttachSlTp: false,
+      supportsStandaloneStopOrders: true,
+      feeRatesAvailable: verify.valid,
+      diagnosticNote: verify.error,
+      probedAt: Date.now(),
+    };
+    this.lastCapabilities = caps;
+    return caps;
   }
 
   public async getAccountSnapshot(): Promise<AccountSnapshot> {
@@ -735,6 +802,7 @@ export class BinanceFuturesRestClient {
     const apiFuturesAllowed = restrictions.available ? restrictions.enableFutures !== false : true;
 
     return {
+      exchangeId: 'binance',
       connected: true,
       canTrade: Boolean(raw.canTrade && apiFuturesAllowed),
       canWithdraw: apiWithdrawEnabled,
@@ -775,9 +843,11 @@ export class BinanceFuturesRestClient {
         const leverage = Number(p.leverage);
         const notional = Math.abs(Number(p.notional));
         return {
+          exchangeId: 'binance',
           symbol: p.symbol,
           direction: amt >= 0 ? 'LONG' : 'SHORT',
           positionSide: p.positionSide,
+          contractSize: 1,
           quantity: Math.abs(amt),
           entryPrice: Number(p.entryPrice),
           markPrice: Number(p.markPrice),

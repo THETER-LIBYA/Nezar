@@ -2,6 +2,7 @@ import {
   estimateIsolatedLiquidationPrice,
   floorToStep,
   getBracketForNotional,
+  getContractMultiplier,
   validateOrderFilters,
 } from '../binance/filters';
 import { estimateWalkImpactBps } from '../strategy/orderflow';
@@ -224,8 +225,13 @@ export function evaluateRiskAndCosts(
   const halfSpreadRate = Math.max(0, book.spreadBps / 2) / 10000;
   const rawTargetNotional = riskBudgetUsdt / (stopDistancePct + entryFeeRate + exitFeeRate + halfSpreadRate);
 
+  const contractMult = getContractMultiplier(spec);
+
   // Aggregate exposure check
-  const currentExposure = ctx.openPositions.reduce((s, p) => s + p.quantity * p.markPrice, 0);
+  const currentExposure = ctx.openPositions.reduce(
+    (s, p) => s + p.quantity * (p.contractSize ?? 1) * p.markPrice,
+    0
+  );
   const maxAggregateNotional = ctx.account.totalMarginBalance * (ctx.settings.maxAggregateExposurePct / 100);
   const remainingExposureRoom = Math.max(0, maxAggregateNotional - currentExposure);
   const cappedNotional = Math.min(rawTargetNotional, remainingExposureRoom);
@@ -234,7 +240,7 @@ export function evaluateRiskAndCosts(
     return reject(`Capped notional ${cappedNotional.toFixed(2)} USDT below minNotional ${spec.minNotional}.`);
   }
 
-  // 3. Dynamic Leverage clamped by official Binance Leverage Brackets & Policy
+  // 3. Dynamic Leverage clamped by official Exchange Leverage Brackets & Policy
   const bracket = getBracketForNotional(spec.leverageBrackets, cappedNotional);
   const maxAllowedLev = Math.min(ctx.settings.maxLeveragePolicy, bracket.initialLeverage, spec.maxLeverage);
   const leverage = Math.max(1, maxAllowedLev);
@@ -245,14 +251,14 @@ export function evaluateRiskAndCosts(
   }
 
   // 4. Contract Filter Validation (StepSize, MinQty, MinNotional)
-  const rawQty = cappedNotional / signal.entryPrice;
+  const rawQty = cappedNotional / (signal.entryPrice * contractMult);
   const filterCheck = validateOrderFilters(spec, rawQty, signal.entryPrice, true);
   if (!filterCheck.valid) {
-    return reject(filterCheck.reason ?? 'Order failed Binance contract filters.');
+    return reject(filterCheck.reason ?? 'Order failed exchange contract filters.');
   }
 
   const quantity = filterCheck.adjustedQty;
-  const positionNotional = quantity * filterCheck.adjustedPrice;
+  const positionNotional = quantity * contractMult * filterCheck.adjustedPrice;
   const maintenanceMargin = positionNotional * bracket.maintMarginRatio;
   const liquidationPrice = estimateIsolatedLiquidationPrice(
     signal.direction,
@@ -332,8 +338,8 @@ export function evaluateRiskAndCosts(
   const canSplit =
     halfQty >= spec.minQty &&
     remQty >= spec.minQty &&
-    halfQty * filterCheck.adjustedPrice >= spec.minNotional &&
-    remQty * filterCheck.adjustedPrice >= spec.minNotional;
+    halfQty * contractMult * filterCheck.adjustedPrice >= spec.minNotional &&
+    remQty * contractMult * filterCheck.adjustedPrice >= spec.minNotional;
 
   return {
     approved: true,

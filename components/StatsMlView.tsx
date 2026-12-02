@@ -1,16 +1,17 @@
 'use client';
 
 import React, { useState } from 'react';
-import { Activity, Brain, RefreshCw, RotateCcw, TrendingUp } from 'lucide-react';
+import { Activity, Bot, Brain, RefreshCw, RotateCcw, TrendingUp } from 'lucide-react';
 import { SparklineSvg } from './SparklineSvg';
-import type { DashboardData } from './types';
+import type { DashboardData, ExchangeId } from './types';
 
 interface StatsMlViewProps {
+  exchangeId: ExchangeId;
   data: DashboardData;
   onRefresh: () => Promise<void>;
 }
 
-export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
+export function StatsMlView({ exchangeId, data, onRefresh }: StatsMlViewProps) {
   const [training, setTraining] = useState(false);
   const [backtesting, setBacktesting] = useState(false);
   const [trainResult, setTrainResult] = useState<string | null>(null);
@@ -28,6 +29,9 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
     baselineNetPnl: number;
   } | null>(null);
   const [rollingBack, setRollingBack] = useState<string | null>(null);
+
+  const exchangeLabel = exchangeId === 'mexc' ? 'MEXC' : 'Binance';
+  const defaultSymbols = exchangeId === 'mexc' ? ['BTC_USDT', 'ETH_USDT'] : ['BTCUSDT', 'ETHUSDT'];
 
   const trades = React.useMemo(() => data.tradeHistory ?? [], [data.tradeHistory]);
   const wins = trades.filter((t) => t.outcome === 'WIN');
@@ -48,6 +52,9 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
   }, [trades]);
 
   const activeModel = data.mlModels.find((m) => m.is_active) ?? data.mlModels[0] ?? null;
+  const paperAcct = data.paperTrading?.account;
+  const paperWinRate =
+    paperAcct && paperAcct.tradesCount > 0 ? (paperAcct.winsCount / paperAcct.tradesCount) * 100 : 0;
 
   const handleTrainModel = async () => {
     setTraining(true);
@@ -57,8 +64,9 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          exchange: exchangeId,
           action: 'TRAIN_WALK_FORWARD',
-          symbols: data.topCandidates?.slice(0, 2).map((c) => c.symbol) ?? ['BTCUSDT', 'ETHUSDT'],
+          symbols: data.topCandidates?.slice(0, 2).map((c) => c.symbol) ?? defaultSymbols,
         }),
       });
       const json = (await resp.json()) as {
@@ -69,10 +77,10 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
         oosMetrics?: { rocAuc: number; brierScore: number; oosProfitFactor: number };
       };
       if (!json.ok) {
-        setTrainResult(`فشل التدريب: ${json.error}`);
+        setTrainResult(`فشل التدريب (${exchangeLabel}): ${json.error}`);
       } else {
         setTrainResult(
-          `${json.version}: AUC=${json.oosMetrics?.rocAuc} | Brier=${json.oosMetrics?.brierScore} — ${json.decisionReason}`
+          `${json.version}: AUC=${json.oosMetrics?.rocAuc} · Brier=${json.oosMetrics?.brierScore} — ${json.decisionReason}`
         );
         await onRefresh();
       }
@@ -87,11 +95,12 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
     setBacktesting(true);
     setTrainResult(null);
     try {
-      const targetSym = data.topCandidates?.[0]?.symbol ?? 'BTCUSDT';
+      const targetSym = data.topCandidates?.[0]?.symbol ?? defaultSymbols[0];
       const resp = await fetch('/api/ml', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          exchange: exchangeId,
           action: 'PAPER_REPLAY_BACKTEST',
           symbols: [targetSym],
           bars1m: 1000,
@@ -119,7 +128,7 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
         };
       };
       if (!json.ok || !json.replayReport) {
-        setTrainResult(`فشل الاختبار التاريخي: ${json.error ?? 'بيانات غير كافية'}`);
+        setTrainResult(`فشل الاختبار التاريخي (${exchangeLabel}): ${json.error ?? 'بيانات غير كافية'}`);
       } else {
         const intelRes = json.replayReport.oosBacktestWithIntel;
         const baseRes = json.replayReport.oosBacktestBaselineStatic;
@@ -150,7 +159,7 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
       await fetch('/api/ml', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'ROLLBACK', targetVersion: version }),
+        body: JSON.stringify({ exchange: exchangeId, action: 'ROLLBACK', targetVersion: version }),
       });
       await onRefresh();
     } finally {
@@ -172,9 +181,11 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
         <div className="flex items-center justify-between mb-3">
           <div className="flex items-center gap-2">
             <TrendingUp className="w-5 h-5 text-emerald-400" />
-            <h2 className="text-base font-bold text-white">أداء المحرك والإحصائيات الفعلية</h2>
+            <h2 className="text-base font-bold text-white">
+              أداء {exchangeLabel} والإحصائيات الفعلية
+            </h2>
           </div>
-          <span className="text-xs text-slate-400 tabular-nums">{trades.length} صفقة</span>
+          <span className="text-xs text-slate-400 tabular-nums">{trades.length} صفقة حية</span>
         </div>
 
         <div className="grid grid-cols-3 gap-2.5 text-center mb-4">
@@ -205,10 +216,56 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
         </div>
 
         <div className="rounded-xl bg-slate-950/60 border border-slate-800/80 p-3">
-          <div className="text-xs text-slate-400 mb-2">منحنى العائد التراكمي (USDT)</div>
+          <div className="text-xs text-slate-400 mb-2">منحنى العائد التراكمي — {exchangeLabel} (USDT)</div>
           <SparklineSvg values={equityPoints} positive={avgNetPnl >= 0} height={68} />
         </div>
       </div>
+
+      {/* Autonomous Paper Trading Summary */}
+      {paperAcct && (
+        <div className="glass-card rounded-2xl p-4 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Bot className="w-4 h-4 text-cyan-400" />
+              <h3 className="text-sm font-bold text-white">أداء التداول الورقي الذاتي ({exchangeLabel})</h3>
+            </div>
+            <span className="text-[11px] text-slate-400 tabular-nums">
+              {paperAcct.tradesCount} صفقة · {paperWinRate.toFixed(1)}% نجاح
+            </span>
+          </div>
+          <div className="grid grid-cols-4 gap-2 text-center text-xs tabular-nums">
+            <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-2">
+              <div className="text-[10px] text-slate-400">الرصيد الورقي</div>
+              <div dir="ltr" className="font-bold text-white mt-0.5">
+                {paperAcct.walletBalance.toFixed(2)}
+              </div>
+            </div>
+            <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-2">
+              <div className="text-[10px] text-slate-400">الصافي المحقق</div>
+              <div
+                dir="ltr"
+                className={`font-bold mt-0.5 ${paperAcct.realizedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}
+              >
+                {paperAcct.realizedPnl >= 0 ? '+' : ''}
+                {paperAcct.realizedPnl.toFixed(2)}
+              </div>
+            </div>
+            <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-2">
+              <div className="text-[10px] text-slate-400">الربح العائم</div>
+              <div dir="ltr" className="font-bold text-cyan-300 mt-0.5">
+                {paperAcct.unrealizedPnl >= 0 ? '+' : ''}
+                {paperAcct.unrealizedPnl.toFixed(2)}
+              </div>
+            </div>
+            <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-2">
+              <div className="text-[10px] text-slate-400">الرسوم المقدرة</div>
+              <div dir="ltr" className="font-bold text-amber-300 mt-0.5">
+                {paperAcct.totalCommission.toFixed(2)}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Machine Learning Pipeline & Calibration Card */}
       <div className="glass-card-cyan rounded-2xl p-4 space-y-3">
@@ -216,9 +273,11 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
           <div className="flex items-center gap-2">
             <Brain className="w-5 h-5 text-cyan-400" />
             <div>
-              <h3 className="text-sm sm:text-base font-bold text-white">محرك التعلم الآلي (GBDT + Platt)</h3>
+              <h3 className="text-sm sm:text-base font-bold text-white">
+                محرك التعلم الآلي المستقل ({exchangeLabel})
+              </h3>
               <p className="text-[11px] text-slate-400">
-                Purged Walk-Forward Validation · Zero Data Leakage
+                Purged Walk-Forward · Serialized Multi-Exchange Scheduler
               </p>
             </div>
           </div>
@@ -228,7 +287,7 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
               type="button"
               disabled={backtesting}
               onClick={handlePaperReplay}
-              className="flex items-center gap-1.5 rounded-xl bg-emerald-500/20 border border-emerald-400/40 px-3 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-50 min-h-[40px]"
+              className="flex items-center gap-1.5 rounded-xl bg-emerald-500/20 border border-emerald-400/40 px-3 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-50 min-h-[40px] whitespace-nowrap shrink-0"
             >
               <Activity className={`w-3.5 h-3.5 ${backtesting ? 'animate-spin' : ''}`} />
               <span>{backtesting ? 'اختبار تاريخي...' : 'Paper Replay OOS'}</span>
@@ -237,13 +296,22 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
               type="button"
               disabled={training}
               onClick={handleTrainModel}
-              className="flex items-center gap-1.5 rounded-xl bg-cyan-500/20 border border-cyan-400/40 px-3 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-50 min-h-[40px]"
+              className="flex items-center gap-1.5 rounded-xl bg-cyan-500/20 border border-cyan-400/40 px-3 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/30 disabled:opacity-50 min-h-[40px] whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${training ? 'animate-spin' : ''}`} />
-              <span>{training ? 'جاري التدريب...' : 'تدريب Walk-Forward'}</span>
+              <span>{training ? 'جاري التدريب...' : 'تدريب الآن'}</span>
             </button>
           </div>
         </div>
+
+        {data.mlStatus && (
+          <div className="rounded-xl bg-slate-900/75 border border-slate-800 px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2">
+            <span className="text-slate-300">{data.mlStatus.lastTrainingReason}</span>
+            <span dir="ltr" className="font-mono text-[11px] text-cyan-300 tabular-nums">
+              {data.mlStatus.lastTrainingStatus} · {data.mlStatus.samplesCount} samples ({data.mlStatus.realTradeSamplesCount} closed) · Drift {data.mlStatus.driftStatus}
+            </span>
+          </div>
+        )}
 
         {trainResult && (
           <div className="rounded-xl bg-emerald-950/50 border border-emerald-500/30 p-2.5 text-xs text-emerald-200">
@@ -278,16 +346,13 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
                 </div>
               </div>
             </div>
-            <div className="text-[11px] text-slate-400">
-              خروج مبكر: {backtestReport.earlyExitsCount} · حماية أرباح ديناميكية: {backtestReport.profitProtectionsCount}
-            </div>
           </div>
         )}
 
         {activeModel ? (
           <div className="space-y-3">
             <div className="flex items-center justify-between text-xs border-b border-slate-800 pb-2">
-              <span className="text-slate-400">النموذج النشط:</span>
+              <span className="text-slate-400">النموذج النشط ({exchangeLabel}):</span>
               <span dir="ltr" className="font-mono text-emerald-300 font-semibold">
                 {activeModel.version}
               </span>
@@ -333,7 +398,7 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
                   </div>
                 </div>
                 <div className="rounded-lg bg-slate-900/60 border border-slate-800 p-2">
-                  <div className="text-slate-400">Baseline PF vs Momentum/Rev</div>
+                  <div className="text-slate-400">Baseline PF vs Momentum</div>
                   <div dir="ltr" className="font-mono text-cyan-300 mt-0.5">
                     Base: {Number(latestSegmentMetrics.baseline?.oosProfitFactor ?? 0).toFixed(2)} · Mom: {Number(latestSegmentMetrics.byStrategy.MOMENTUM_HARVEST?.oosProfitFactor ?? 0).toFixed(2)}
                   </div>
@@ -343,13 +408,13 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
           </div>
         ) : (
           <div className="rounded-xl bg-slate-900/60 border border-slate-800 p-3 text-xs text-slate-300">
-            لم يتم تدريب نموذج GBDT محفوظ في Supabase بعد. اضغط على «تدريب Walk-Forward» لبناء أول نموذج معاير على شموع Binance التاريخية الفعلية.
+            لم يتم ترقية نموذج GBDT محفوظ لمنصة {exchangeLabel} بعد — يعمل المحرك تلقائياً على دورة التدريب المجدولة ويمكنك أيضاً تشغيلها يدوياً أعلاه.
           </div>
         )}
 
         {data.mlModels.length > 1 && (
           <div className="space-y-1.5 pt-1">
-            <div className="text-xs text-slate-400 font-medium">سجل النسخ والتراجع (Rollback)</div>
+            <div className="text-xs text-slate-400 font-medium">سجل النسخ والتراجع ({exchangeLabel})</div>
             {data.mlModels.slice(0, 4).map((m) => (
               <div
                 key={m.version}
@@ -386,7 +451,7 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
       <div className="glass-card rounded-2xl p-4">
         <div className="flex items-center gap-2 mb-3">
           <Activity className="w-4 h-4 text-emerald-400" />
-          <h3 className="text-sm font-bold text-white">أفضل عقود USDⓈ-M في الماسح</h3>
+          <h3 className="text-sm font-bold text-white">أفضل عقود {exchangeLabel} في الماسح</h3>
         </div>
         {data.topCandidates && data.topCandidates.length > 0 ? (
           <div className="space-y-2">
@@ -460,7 +525,7 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
       {/* Walk-Forward ML Training Runs Audit Trail */}
       {data.mlTrainingRuns && data.mlTrainingRuns.length > 0 && (
         <div className="glass-card-cyan rounded-2xl p-4 space-y-2">
-          <h3 className="text-sm font-bold text-white">سجل دورات التدريب والتحقق الزمني (Walk-Forward)</h3>
+          <h3 className="text-sm font-bold text-white">سجل دورات التدريب والتحقق الزمني ({exchangeLabel})</h3>
           <div className="space-y-1.5">
             {data.mlTrainingRuns.map((run) => (
               <div
@@ -472,10 +537,8 @@ export function StatsMlView({ data, onRefresh }: StatsMlViewProps) {
                     {run.candidate_version}
                   </span>
                   <span
-                    className={`px-2 py-0.5 rounded font-semibold text-[10px] ${
-                      run.promoted
-                        ? 'bg-emerald-500/20 text-emerald-300'
-                        : 'bg-slate-700/60 text-slate-300'
+                    className={`font-semibold text-[11px] ${
+                      run.promoted ? 'text-emerald-300' : 'text-slate-400'
                     }`}
                   >
                     {run.promoted ? 'تمت الترقية' : 'محتفظ بالبطل الحالي'}

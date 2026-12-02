@@ -1,13 +1,23 @@
 import zlib from 'node:zlib';
-import type { BinanceFuturesRestClient } from '../binance/rest-client';
-import type { Candle } from '../types';
+import type { Candle, ExchangeId, Timeframe } from '../types';
 import { logEvent } from '../utils/logger';
 
+export interface HistoricalKlineClient {
+  exchangeId?: ExchangeId;
+  getKlines(
+    symbol: string,
+    interval: Timeframe,
+    limit?: number,
+    startTime?: number,
+    endTime?: number
+  ): Promise<Candle[]>;
+}
+
 /**
- * Fetches real historical USD-M Futures candles from Binance Futures REST API.
+ * Fetches real historical Futures candles from the exchange REST API (Binance or MEXC).
  */
 export async function fetchRealHistoricalKlines(
-  restClient: BinanceFuturesRestClient,
+  restClient: HistoricalKlineClient,
   symbol: string,
   bars1m = 600
 ): Promise<{
@@ -22,7 +32,8 @@ export async function fetchRealHistoricalKlines(
     restClient.getKlines(symbol, '15m', Math.ceil(safeLimit / 15) + 30),
   ]);
 
-  logEvent('INFO', 'historical_data', 'Fetched real Binance USD-M Futures historical klines', {
+  logEvent('INFO', 'historical_data', 'Fetched real Futures historical klines', {
+    exchangeId: restClient.exchangeId ?? 'binance',
     symbol,
     bars1m: candles1m.length,
     bars5m: candles5m.length,

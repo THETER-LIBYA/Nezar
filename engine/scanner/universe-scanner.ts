@@ -1,5 +1,4 @@
 import type { ContractSpec, ScannerCandidateSummary } from '../types';
-import type { BinanceFuturesRestClient } from '../binance/rest-client';
 
 const LOW_NOMINAL_PRIORITY_SET = new Set([
   '1000PEPEUSDT',
@@ -14,6 +13,27 @@ const LOW_NOMINAL_PRIORITY_SET = new Set([
   'BONKUSDT',
 ]);
 
+export interface ScannerMarketClient {
+  getTicker24hr(): Promise<
+    Array<{
+      symbol: string;
+      priceChangePercent: number;
+      lastPrice: number;
+      volume?: number;
+      quoteVolume: number;
+    }>
+  >;
+  getPremiumIndex(): Promise<
+    Array<{
+      symbol: string;
+      markPrice: number;
+      indexPrice?: number;
+      lastFundingRate: number;
+      nextFundingTime: number;
+    }>
+  >;
+}
+
 export interface ScannerOptions {
   maxActiveSymbols: number;
   minQuoteVolume24h: number;
@@ -24,7 +44,7 @@ export class UniverseScanner {
   private lastScanAt = 0;
   private cachedCandidates: ScannerCandidateSummary[] = [];
 
-  constructor(private readonly restClient: BinanceFuturesRestClient) {}
+  constructor(private readonly restClient: ScannerMarketClient) {}
 
   public getCachedCandidates(): ScannerCandidateSummary[] {
     return this.cachedCandidates;
@@ -65,18 +85,23 @@ export class UniverseScanner {
       const tickFloorBps = (spec.tickSize / markPrice) * 10000;
       if (tickFloorBps > 15) continue; // Skip contracts with coarse tick economics
 
-      const volScore = Math.log10(Math.max(1, ticker.quoteVolume)) * 6;
-      const momentumScore = Math.min(25, Math.abs(ticker.priceChangePercent) * 1.4);
+      const volScore = Math.log10(Math.max(1, ticker.quoteVolume)) * 7.5;
+      const momentumScore = Math.min(18, Math.abs(ticker.priceChangePercent) * 1.2);
+      const overextendedPenalty = Math.abs(ticker.priceChangePercent) > 30 ? -4 : 0;
       const tickEfficiency = Math.max(0, 15 - tickFloorBps * 2);
       const fundingPenalty = Math.abs(fundingRate) * 10000 > 8 ? -8 : 0;
 
+      const normalizedSym = ticker.symbol.replace('_', '').toUpperCase();
       const isLowNominal =
         opts.preferLowNominalPrice &&
-        (LOW_NOMINAL_PRIORITY_SET.has(ticker.symbol) || markPrice < 1.0);
+        (LOW_NOMINAL_PRIORITY_SET.has(normalizedSym) || markPrice < 1.0);
       const lowNominalBonus = isLowNominal ? 4 : 0;
 
       const scannerScore = Number(
-        Math.max(0, volScore + momentumScore + tickEfficiency + fundingPenalty + lowNominalBonus).toFixed(2)
+        Math.max(
+          0,
+          volScore + momentumScore + overextendedPenalty + tickEfficiency + fundingPenalty + lowNominalBonus
+        ).toFixed(2)
       );
 
       candidates.push({

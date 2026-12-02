@@ -519,7 +519,7 @@ describe('Next.js App Router API Route Security & Validation', () => {
       expect(JSON.stringify(stopJson)).not.toContain('super-secret-should-never-leak');
 
       // GET /api/dashboard exposes non-secret engineAuthError flag & message on 401 from /state
-      const dashResp = await getDashboard();
+      const dashResp = await getDashboard(new NextRequest('http://localhost/api/dashboard'));
       expect(dashResp.status).toBe(200);
       const dashJson = await dashResp.json();
       expect(dashJson.source).toBe('vercel_direct');

@@ -1,4 +1,111 @@
+export type ExchangeId = 'binance' | 'mexc';
+
+export interface DashboardExchangeCapabilities {
+  exchangeId: ExchangeId;
+  restMarketReady?: boolean;
+  accountReadReady?: boolean;
+  futuresTradingVerified?: boolean;
+  executionSupported: boolean;
+  withdrawDisabled?: boolean;
+  positionMode?: 'ONE_WAY' | 'HEDGE' | 'UNKNOWN';
+  diagnosticNote?: string | null;
+  probedAt?: number;
+}
+
+export interface DashboardMlStatus {
+  exchangeId: ExchangeId;
+  activeModelVersion: string;
+  lastTrainedAt: string | null;
+  lastTrainingStatus: 'IDLE' | 'TRAINING' | 'PROMOTED' | 'KEPT_CHAMPION' | 'WAITING_DATA' | 'ERROR';
+  lastTrainingReason: string;
+  samplesCount: number;
+  realTradeSamplesCount: number;
+  driftPsi: number;
+  driftStatus: 'OK' | 'WARNING' | 'CRITICAL';
+  dataQualityOk: boolean;
+  nextScheduledAt: number | null;
+}
+
+export interface DashboardPaperAccount {
+  exchangeId: ExchangeId;
+  initialBalance: number;
+  walletBalance: number;
+  availableBalance: number;
+  realizedPnl: number;
+  unrealizedPnl: number;
+  totalCommission: number;
+  tradesCount: number;
+  winsCount: number;
+  lossesCount: number;
+  updatedAt: number;
+}
+
+export interface DashboardPaperPosition {
+  id: string;
+  exchangeId?: ExchangeId;
+  symbol: string;
+  strategy: string;
+  direction: 'LONG' | 'SHORT';
+  contractSize?: number;
+  contract_size?: number;
+  quantity: number;
+  entryPrice?: number;
+  entry_price?: number;
+  markPrice?: number;
+  mark_price?: number;
+  stopLossPrice?: number;
+  stop_loss_price?: number;
+  takeProfit1Price?: number;
+  take_profit_1_price?: number;
+  takeProfit2Price?: number;
+  take_profit_2_price?: number;
+  leverage: number;
+  unrealizedPnl?: number;
+  unrealized_pnl?: number;
+  openedAt?: number;
+  opened_at?: string;
+}
+
+export interface DashboardPaperTrade {
+  id: string;
+  symbol: string;
+  strategy: string;
+  direction: 'LONG' | 'SHORT';
+  leverage: number;
+  entryPrice?: number;
+  entry_price?: number;
+  exitPrice?: number;
+  exit_price?: number;
+  netPnl?: number;
+  net_pnl?: number;
+  rMultiple?: number;
+  r_multiple?: number;
+  exitReason?: string;
+  exit_reason?: string;
+  outcome: 'WIN' | 'LOSS' | 'BREAKEVEN';
+  closedAt?: string;
+  closed_at?: string;
+}
+
+export interface DashboardExchangeCompactSummary {
+  exchangeId: ExchangeId;
+  state: string;
+  isReadyToTrade: boolean;
+  marketWsReady: boolean;
+  accountReady: boolean;
+  executionSupported: boolean;
+  paperActive: boolean;
+  paperWalletBalance: number;
+  paperRealizedPnl: number;
+  paperTradesCount: number;
+  paperOpenPositionsCount?: number;
+  activeModelVersion: string;
+  mlStatus?: DashboardMlStatus | null;
+  walletBalance?: number;
+}
+
 export interface DashboardAccount {
+  exchangeId?: ExchangeId;
   connected: boolean;
   canTrade: boolean;
   canWithdraw: boolean;
@@ -56,6 +163,7 @@ export interface DashboardOpenPosition {
   direction: 'LONG' | 'SHORT';
   positionSide: string;
   quantity: number;
+  contractSize?: number;
   entryPrice: number;
   markPrice: number;
   liquidationPrice: number;
@@ -91,7 +199,7 @@ export interface DashboardReadinessReport {
 
 export interface DashboardOpportunity {
   symbol: string;
-  direction: 'LONG' | 'SHORT';
+  direction: 'LONG' | 'SHORT' | 'NEUTRAL';
   strategy: string;
   hasActiveSignal: boolean;
   markPrice: number;
@@ -153,13 +261,32 @@ export interface DashboardMLModel {
 
 export interface DashboardData {
   source: string;
+  exchangeId?: ExchangeId;
   engineOnline: boolean;
   engineAuthError?: boolean;
   engineAuthMessage?: string;
   engineApiKeyConfigured?: boolean;
   engineState: string;
   readiness?: DashboardReadinessReport;
+  capabilities?: DashboardExchangeCapabilities | null;
+  mlStatus?: DashboardMlStatus | null;
+  paperTrading?: {
+    active: boolean;
+    account: DashboardPaperAccount;
+    openPositions: DashboardPaperPosition[];
+    recentTrades: DashboardPaperTrade[];
+  };
+  exchangesSummary?: {
+    binance: DashboardExchangeCompactSummary;
+    mexc: DashboardExchangeCompactSummary;
+    trainingActiveExchange?: ExchangeId | null;
+  };
+  connectionsSummary?: {
+    binance: { api_key_masked?: string; permissions_verified?: boolean; last_verified_at?: string } | null;
+    mexc: { api_key_masked?: string; permissions_verified?: boolean; last_verified_at?: string; capabilities?: DashboardExchangeCapabilities | null } | null;
+  };
   binancePublicConnected?: boolean;
+  exchangePublicConnected?: boolean;
   credentialsSource?: string;
   maskedKey?: string;
   account: DashboardAccount;

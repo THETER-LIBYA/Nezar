@@ -6,6 +6,8 @@ import {
   ArrowDown,
   ArrowUp,
   BarChart3,
+  Bot,
+  Brain,
   CheckCircle2,
   ChevronLeft,
   Clock,
@@ -21,15 +23,17 @@ import {
   Zap,
 } from 'lucide-react';
 import { SparklineSvg } from './SparklineSvg';
-import type { DashboardData } from './types';
+import type { DashboardData, ExchangeId } from './types';
 
 interface DashboardHomeProps {
+  exchangeId: ExchangeId;
   data: DashboardData;
   loading: boolean;
   onOpenPositions: () => void;
   onOpenStats: () => void;
   onInspectOpportunity: () => void;
   onOpenSettings: () => void;
+  onOpenHistory: () => void;
 }
 
 const EQUALIZER_WEIGHTS = [0.35, 0.55, 0.72, 0.9, 0.62, 1.0, 0.78, 0.95, 0.65, 0.48, 0.34];
@@ -44,20 +48,36 @@ function formatRelativeArabicTime(isoDate: string): string {
   return `منذ ${Math.floor(diffHr / 24)} يوم`;
 }
 
+function formatSymbolDisplay(symbol: string): string {
+  if (symbol.includes('_')) return symbol.replace('_', '/');
+  return symbol.replace('USDT', '/USDT');
+}
+
 export function DashboardHome({
+  exchangeId,
   data,
   loading,
   onOpenPositions,
   onOpenStats,
   onInspectOpportunity,
   onOpenSettings,
+  onOpenHistory,
 }: DashboardHomeProps) {
-  const { account, settings, openPositions, bestOpportunity, tradeHistory } = data;
+  const { account, settings, openPositions, bestOpportunity, tradeHistory, paperTrading, mlStatus, capabilities } =
+    data;
+  const isMexc = exchangeId === 'mexc';
+  const exchangeLabel = isMexc ? 'MEXC' : 'Binance';
+
   const isAccountConnected = account.connected;
   const isReady = data.engineState === 'READY' || Boolean(data.readiness?.isReadyToTrade);
   const isTradingActive = settings.tradingEnabled && !settings.emergencyStop && data.engineState === 'TRADING';
   const isScanning =
-    data.engineState === 'SCANNING' || isReady || isTradingActive || data.binancePublicConnected || data.engineOnline;
+    data.engineState === 'SCANNING' ||
+    isReady ||
+    isTradingActive ||
+    data.binancePublicConnected ||
+    data.exchangePublicConnected ||
+    data.engineOnline;
 
   const netPnl = isAccountConnected
     ? account.sessionRealizedPnl + account.totalUnrealizedProfit
@@ -68,7 +88,6 @@ export function DashboardHome({
       ? (netPnl / account.totalWalletBalance) * 100
       : 0;
 
-  // Build real equity sparkline from tradeHistory (never fabricated)
   const equitySeries = React.useMemo(() => {
     if (!tradeHistory || tradeHistory.length === 0) return [];
     return [...tradeHistory]
@@ -81,16 +100,10 @@ export function DashboardHome({
       }, []);
   }, [tradeHistory]);
 
-  // Real calculated risk position notional based on real availableBalance & risk %
   const estimatedPositionNotional = React.useMemo(() => {
     if (!isAccountConnected || account.availableBalance <= 0) return null;
     const riskBudget = account.availableBalance * (settings.maxRiskPerTradePct / 100);
-    // Standard 0.4% stop distance preview capped by maxLeveragePolicy * availableBalance
-    const notional = Math.min(
-      riskBudget / 0.0045,
-      account.availableBalance * settings.maxLeveragePolicy * 0.85
-    );
-    return notional;
+    return Math.min(riskBudget / 0.0045, account.availableBalance * settings.maxLeveragePolicy * 0.85);
   }, [isAccountConnected, account.availableBalance, settings.maxRiskPerTradePct, settings.maxLeveragePolicy]);
 
   const lastTrade = tradeHistory[0] ?? null;
@@ -98,9 +111,9 @@ export function DashboardHome({
   const engineHeadline = settings.emergencyStop
     ? 'إيقاف طارئ'
     : !isAccountConnected
-      ? 'بانتظار الربط'
+      ? 'تداول ورقي ذاتي'
       : isTradingActive
-        ? 'يعمل الآن'
+        ? 'يتداول الآن'
         : isReady
           ? 'جاهز للتداول'
           : 'فحص السوق';
@@ -108,37 +121,65 @@ export function DashboardHome({
   const engineSubline = settings.emergencyStop
     ? 'تم إيقاف التنفيذ لحماية الحساب'
     : !isAccountConnected
-      ? 'فحص السوق مستمر — اربط مفاتيح Binance'
+      ? `الماسح والـ Paper وML يعملون على ${exchangeLabel}`
       : isTradingActive
-        ? 'مراقبة السيولة وإدارة الصفقات...'
+        ? `مراقبة السيولة وإدارة الصفقات على ${exchangeLabel}...`
         : isReady
           ? 'البيانات والحساب والـ ML جاهزة للتداول'
-          : data.readiness?.blockingReasons?.[0] ?? 'فحص السوق وتجهيز الشروط...';
+          : data.readiness?.blockingReasons?.[0] ?? `فحص سيولة ${exchangeLabel}...`;
 
   const oppSymbolDisplay = bestOpportunity
-    ? bestOpportunity.symbol.replace('USDT', '/USDT')
+    ? formatSymbolDisplay(bestOpportunity.symbol)
     : loading
       ? 'جاري الفحص...'
       : '---/USDT';
 
   const oppTickerShort = bestOpportunity
-    ? bestOpportunity.symbol.replace('1000', '').replace('USDT', '')
-    : 'NQS';
+    ? bestOpportunity.symbol.replace('1000', '').replace(/_?USDT$/, '')
+    : isMexc
+      ? 'MEXC'
+      : 'NQS';
+
+  const primaryBorderClass = isMexc ? 'border-[#1972ff]/50' : 'border-emerald-400/50';
+  const primaryTextClass = isMexc ? 'text-sky-400' : 'text-emerald-400';
+  const primaryIconBgClass = isMexc
+    ? 'bg-[#1972ff]/15 border-[#1972ff]/35 text-sky-400'
+    : 'bg-emerald-500/15 border-emerald-400/25 text-emerald-400';
+  const barGradientClass = isMexc ? 'from-[#1972ff] to-cyan-300' : 'from-emerald-500 to-cyan-300';
+
+  const paperAcct = paperTrading?.account;
+  const paperWinRate =
+    paperAcct && paperAcct.tradesCount > 0 ? (paperAcct.winsCount / paperAcct.tradesCount) * 100 : 0;
 
   return (
     <div className="space-y-3.5 pb-4">
+      {/* Execution Capability Notice when MEXC OpenAPI order API is restricted/maintenance */}
+      {isMexc && capabilities && !capabilities.executionSupported && isAccountConnected && (
+        <div className="rounded-xl bg-[#0c1d3d]/90 border border-sky-400/35 px-3.5 py-2.5 text-xs text-sky-100 flex items-center justify-between gap-3">
+          <div>
+            <span className="font-bold text-sky-300">تنبيه قدرات MEXC OpenAPI: </span>
+            <span>
+              التداول الحقيقي مقيد حالياً على OpenAPI، بينما يستمر الماسح والتداول الورقي الذاتي وتدريب ML بشكل كامل.
+            </span>
+          </div>
+          <span dir="ltr" className="text-[11px] font-mono text-amber-300 whitespace-nowrap shrink-0">
+            PAPER + ML ACTIVE
+          </span>
+        </div>
+      )}
+
       {/* =====================================================================
           HERO 3-PART CLUSTER: Account Balance | Center Engine Gauge | Net PnL
-          (Matches reference screenshot left-center-right layout on mobile & desktop)
          ===================================================================== */}
       <div className="grid grid-cols-12 items-center gap-2.5 sm:gap-4 pt-1">
-        {/* Right-in-RTL / Visual Right or Left: Account Balance Card */}
         <div className="col-span-4 glass-card rounded-2xl p-2.5 sm:p-4 flex flex-col justify-between min-h-[146px] sm:min-h-[168px]">
           <div className="flex flex-col items-center text-center gap-1">
-            <div className="w-8 h-8 rounded-xl bg-emerald-500/15 border border-emerald-400/25 flex items-center justify-center text-emerald-400">
+            <div className={`w-8 h-8 rounded-xl border flex items-center justify-center ${primaryIconBgClass}`}>
               <Wallet className="w-4 h-4" />
             </div>
-            <span className="text-[11px] sm:text-xs text-slate-300 font-medium">رصيد الحساب</span>
+            <span className="text-[11px] sm:text-xs text-slate-300 font-medium">
+              رصيد {exchangeLabel}
+            </span>
           </div>
 
           <div className="text-center my-1">
@@ -149,7 +190,7 @@ export function DashboardHome({
           </div>
 
           {isAccountConnected ? (
-            <div className="flex items-center justify-center gap-1 text-[10px] sm:text-xs font-medium tabular-nums text-emerald-400">
+            <div className={`flex items-center justify-center gap-1 text-[10px] sm:text-xs font-medium tabular-nums ${primaryTextClass}`}>
               <TrendingUp className="w-3 h-3 shrink-0" />
               <span dir="ltr">
                 {netPnl >= 0 ? '+' : ''}
@@ -163,24 +204,25 @@ export function DashboardHome({
               onClick={onOpenSettings}
               className="text-[10px] sm:text-xs text-cyan-400 hover:text-cyan-300 underline underline-offset-2 text-center"
             >
-              ربط الحساب
+              ربط {exchangeLabel}
             </button>
           )}
         </div>
 
         {/* Center Circular Engine Gauge */}
         <div className="col-span-4 flex items-center justify-center">
-          <div className="relative w-[132px] h-[132px] sm:w-[172px] sm:h-[172px] rounded-full hero-gauge-ring flex flex-col items-center justify-center p-2.5 border-2 border-emerald-400/50">
-            {/* Rotating outer emerald/cyan arc */}
+          <div
+            className={`relative w-[132px] h-[132px] sm:w-[172px] sm:h-[172px] rounded-full hero-gauge-ring flex flex-col items-center justify-center p-2.5 border-2 ${primaryBorderClass}`}
+          >
             <svg
               viewBox="0 0 120 120"
               className={`absolute inset-0 w-full h-full -rotate-90 ${isScanning ? 'opacity-100' : 'opacity-40'}`}
             >
               <defs>
-                <linearGradient id="gaugeArc" x1="0%" y1="0%" x2="100%" y2="100%">
-                  <stop offset="0%" stopColor="#10b981" />
-                  <stop offset="60%" stopColor="#22d3ee" />
-                  <stop offset="100%" stopColor="#10b981" stopOpacity="0.15" />
+                <linearGradient id={`gaugeArc-${exchangeId}`} x1="0%" y1="0%" x2="100%" y2="100%">
+                  <stop offset="0%" stopColor={isMexc ? '#1972ff' : '#10b981'} />
+                  <stop offset="60%" stopColor={isMexc ? '#38bdf8' : '#22d3ee'} />
+                  <stop offset="100%" stopColor={isMexc ? '#1972ff' : '#10b981'} stopOpacity="0.15" />
                 </linearGradient>
               </defs>
               <circle
@@ -188,7 +230,7 @@ export function DashboardHome({
                 cy="60"
                 r="57"
                 fill="none"
-                stroke="url(#gaugeArc)"
+                stroke={`url(#gaugeArc-${exchangeId})`}
                 strokeWidth="3.5"
                 strokeDasharray="270 90"
                 strokeLinecap="round"
@@ -198,7 +240,7 @@ export function DashboardHome({
             <div className="relative z-10 flex flex-col items-center text-center">
               <Rocket
                 className={`w-5 h-5 sm:w-6 sm:h-6 mb-1 ${
-                  isTradingActive ? 'text-emerald-400' : 'text-cyan-300'
+                  isTradingActive ? primaryTextClass : 'text-cyan-300'
                 }`}
               />
               <div className="text-xs sm:text-base font-bold text-white leading-tight">
@@ -208,12 +250,11 @@ export function DashboardHome({
                 {engineSubline}
               </div>
 
-              {/* Signal Equalizer Bars inside bottom of circle */}
               <div className="flex items-end justify-center gap-[2.5px] sm:gap-1 h-4 sm:h-5 mt-2">
                 {EQUALIZER_WEIGHTS.map((w, idx) => (
                   <motion.span
                     key={idx}
-                    className="w-[2.5px] sm:w-[3px] rounded-full bg-gradient-to-t from-emerald-500 to-cyan-300"
+                    className={`w-[2.5px] sm:w-[3px] rounded-full bg-gradient-to-t ${barGradientClass}`}
                     animate={
                       isScanning
                         ? {
@@ -276,21 +317,17 @@ export function DashboardHome({
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') onInspectOpportunity();
         }}
-        className="glass-card rounded-2xl p-3.5 sm:p-4 cursor-pointer transition-transform active:scale-[0.99] hover:border-emerald-400/40"
+        className="glass-card rounded-2xl p-3.5 sm:p-4 cursor-pointer transition-transform active:scale-[0.99] hover:border-sky-400/40"
       >
         <div className="flex items-center justify-between gap-2 mb-3">
           <div className="flex items-center gap-2">
-            <Crosshair className="w-5 h-5 text-emerald-400 shrink-0" />
-            <h2 className="text-sm sm:text-base font-bold text-white">أفضل فرصة حالية</h2>
+            <Crosshair className={`w-5 h-5 shrink-0 ${primaryTextClass}`} />
+            <h2 className="text-sm sm:text-base font-bold text-white">
+              أفضل فرصة حالية ({exchangeLabel})
+            </h2>
           </div>
 
-          <div
-            className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold border ${
-              bestOpportunity?.hasActiveSignal
-                ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
-                : 'bg-cyan-500/15 border-cyan-400/35 text-cyan-200'
-            }`}
-          >
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-cyan-200">
             <Zap className="w-3.5 h-3.5" />
             <span>
               {bestOpportunity?.hasActiveSignal
@@ -303,10 +340,13 @@ export function DashboardHome({
         </div>
 
         <div className="flex items-center justify-between gap-3">
-          {/* Token Avatar + Symbol + 24h Change & Real Sparkline */}
           <div className="flex items-center gap-3 min-w-0 flex-1">
-            <div className="relative w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-gradient-to-br from-emerald-500/25 via-slate-900 to-cyan-500/25 border-2 border-emerald-400/60 shadow-[0_0_18px_rgba(16,185,129,0.25)] flex items-center justify-center shrink-0">
-              <span className="text-sm sm:text-base font-extrabold text-emerald-300 font-[family-name:var(--font-jakarta)] tracking-tight">
+            <div
+              className={`relative w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-gradient-to-br ${
+                isMexc ? 'from-[#1972ff]/30 via-slate-950 to-sky-400/25 border-sky-400/60' : 'from-emerald-500/25 via-slate-900 to-cyan-500/25 border-emerald-400/60'
+              } border-2 flex items-center justify-center shrink-0`}
+            >
+              <span className={`text-sm sm:text-base font-extrabold font-[family-name:var(--font-jakarta)] tracking-tight ${primaryTextClass}`}>
                 {oppTickerShort.slice(0, 5)}
               </span>
             </div>
@@ -339,32 +379,92 @@ export function DashboardHome({
                   </div>
                 </div>
               ) : (
-                <p className="text-xs text-slate-400 mt-0.5">بانتظار بيانات السوق الحية من Binance</p>
+                <p className="text-xs text-slate-400 mt-0.5">بانتظار بيانات السوق الحية من {exchangeLabel}</p>
               )}
             </div>
           </div>
 
-          {/* Vertical Divider + Direction CTA */}
           <div className="border-r border-slate-700/70 pr-3 flex flex-col items-center gap-1.5 shrink-0">
             <div className="flex items-center gap-1 text-[11px] sm:text-xs text-slate-300">
               <span>اتجاه الصفقة</span>
               {bestOpportunity?.direction === 'SHORT' ? (
                 <ArrowDown className="w-3.5 h-3.5 text-rose-400" />
-              ) : (
+              ) : bestOpportunity?.direction === 'LONG' ? (
                 <ArrowUp className="w-3.5 h-3.5 text-emerald-400" />
+              ) : (
+                <Crosshair className="w-3.5 h-3.5 text-cyan-400" />
               )}
             </div>
             <div
               className={`min-w-[84px] sm:min-w-[100px] h-9 rounded-lg flex items-center justify-center font-bold text-sm tracking-wider font-[family-name:var(--font-jakarta)] border ${
                 bestOpportunity?.direction === 'SHORT'
-                  ? 'bg-rose-500/20 border-rose-400/60 text-rose-300 shadow-[0_0_16px_rgba(244,63,94,0.2)]'
-                  : 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300 shadow-[0_0_16px_rgba(16,185,129,0.25)]'
+                  ? 'bg-rose-500/20 border-rose-400/60 text-rose-300'
+                  : bestOpportunity?.direction === 'LONG'
+                    ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300'
+                    : 'bg-cyan-500/15 border-cyan-400/50 text-cyan-200'
               }`}
             >
-              {bestOpportunity?.direction ?? 'SCAN'}
+              {bestOpportunity?.direction === 'NEUTRAL' ? 'SCAN' : bestOpportunity?.direction ?? 'SCAN'}
             </div>
           </div>
         </div>
+
+        {/* Live Multi-Pair Scanner Watchlist Strip */}
+        {data.topCandidates && data.topCandidates.length > 1 && (
+          <div className="mt-3 pt-3 border-t border-slate-800/80">
+            <div className="flex items-center justify-between text-[11px] text-slate-400 mb-2">
+              <span>أزواج {exchangeLabel} قيد المراقبة اللحظية ({data.topCandidates.length})</span>
+              <span className="text-cyan-300/90">فرز تلقائي بالسيولة والانتشار</span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              {data.topCandidates.slice(0, 6).map((cand) => {
+                const isBest = bestOpportunity?.symbol === cand.symbol;
+                return (
+                  <div
+                    key={cand.symbol}
+                    className={`rounded-xl px-2.5 py-2 border transition-colors ${
+                      isBest
+                        ? isMexc
+                          ? 'bg-[#1972ff]/12 border-[#1972ff]/50'
+                          : 'bg-emerald-500/12 border-emerald-400/45'
+                        : 'bg-slate-900/55 border-slate-800/80'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span
+                        dir="ltr"
+                        className="text-xs font-bold text-white font-[family-name:var(--font-jakarta)] truncate"
+                      >
+                        {formatSymbolDisplay(cand.symbol)}
+                      </span>
+                      <span
+                        dir="ltr"
+                        className={`text-[11px] font-bold tabular-nums font-[family-name:var(--font-mono)] ${
+                          cand.priceChangePct24h >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
+                      >
+                        {cand.priceChangePct24h >= 0 ? '+' : ''}
+                        {cand.priceChangePct24h.toFixed(1)}%
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-1 mt-1 text-[10px] text-slate-400 font-[family-name:var(--font-mono)] tabular-nums">
+                      <span dir="ltr">
+                        {cand.markPrice >= 100
+                          ? cand.markPrice.toFixed(1)
+                          : cand.markPrice >= 1
+                            ? cand.markPrice.toFixed(3)
+                            : cand.markPrice.toFixed(5)}
+                      </span>
+                      <span dir="ltr" className="text-cyan-300/85">
+                        {cand.scannerScore.toFixed(0)}pt
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* =====================================================================
@@ -373,7 +473,7 @@ export function DashboardHome({
       <div className="glass-card rounded-2xl px-3 py-3 grid grid-cols-3 divide-x divide-x-reverse divide-slate-700/60 text-center">
         <div className="px-1">
           <div className="flex items-center justify-center gap-1 text-[11px] sm:text-xs text-slate-300">
-            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <ShieldCheck className={`w-3.5 h-3.5 shrink-0 ${primaryTextClass}`} />
             <span>الرافعة المالية</span>
           </div>
           <div
@@ -401,7 +501,7 @@ export function DashboardHome({
 
         <div className="px-1">
           <div className="flex items-center justify-center gap-1 text-[11px] sm:text-xs text-slate-300">
-            <BarChart3 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <BarChart3 className={`w-3.5 h-3.5 shrink-0 ${primaryTextClass}`} />
             <span>مستوى المخاطرة</span>
           </div>
           <div
@@ -411,6 +511,78 @@ export function DashboardHome({
             {settings.maxRiskPerTradePct.toFixed(1)}%
           </div>
         </div>
+      </div>
+
+      {/* =====================================================================
+          AUTONOMOUS PAPER TRADING & ML INTELLIGENCE STRIP (Per Exchange)
+         ===================================================================== */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <button
+          type="button"
+          onClick={onOpenHistory}
+          className="glass-card rounded-2xl p-3.5 text-right hover:border-sky-400/40 transition-colors"
+        >
+          <div className="flex items-center justify-between mb-2">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+              <Bot className={`w-4 h-4 ${primaryTextClass}`} />
+              <span>التداول الورقي الذاتي ({exchangeLabel})</span>
+            </div>
+            <span className="text-[11px] text-cyan-300">نشط تلقائياً</span>
+          </div>
+          <div className="grid grid-cols-3 gap-2 text-center text-xs tabular-nums">
+            <div>
+              <div className="text-[10px] text-slate-400">رصيد المحاكاة</div>
+              <div dir="ltr" className="font-bold text-white font-[family-name:var(--font-mono)] mt-0.5">
+                {paperAcct ? paperAcct.walletBalance.toFixed(2) : '1000.00'}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] text-slate-400">الربح الورقي</div>
+              <div
+                dir="ltr"
+                className={`font-bold font-[family-name:var(--font-mono)] mt-0.5 ${
+                  (paperAcct?.realizedPnl ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                }`}
+              >
+                {(paperAcct?.realizedPnl ?? 0) >= 0 ? '+' : ''}
+                {(paperAcct?.realizedPnl ?? 0).toFixed(2)}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] text-slate-400">الصفقات / النجاح</div>
+              <div dir="ltr" className="font-bold text-cyan-300 font-[family-name:var(--font-mono)] mt-0.5">
+                {paperAcct?.tradesCount ?? 0} · {paperWinRate.toFixed(0)}%
+              </div>
+            </div>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenStats}
+          className="glass-card-cyan rounded-2xl p-3.5 text-right hover:border-cyan-400/45 transition-colors"
+        >
+          <div className="flex items-center justify-between mb-2">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+              <Brain className="w-4 h-4 text-cyan-400" />
+              <span>التدريب الذاتي والانجراف ({exchangeLabel})</span>
+            </div>
+            <span dir="ltr" className="text-[11px] font-mono text-slate-300">
+              {mlStatus?.lastTrainingStatus ?? (data.mlModels[0]?.is_active ? 'PROMOTED' : 'IDLE')}
+            </span>
+          </div>
+          <div className="flex items-center justify-between text-xs text-slate-300 gap-2">
+            <span className="truncate">
+              {mlStatus?.lastTrainingReason ??
+                (data.mlModels[0]?.version
+                  ? `النموذج النشط: ${data.mlModels[0].version}`
+                  : 'جدولة Walk-Forward تعمل ذاتياً بالخلفية.')}
+            </span>
+            <span dir="ltr" className="font-mono text-[11px] text-emerald-300 whitespace-nowrap shrink-0 tabular-nums">
+              PSI {(mlStatus?.driftPsi ?? Number(data.mlModels[0]?.drift_psi ?? 0)).toFixed(2)}
+            </span>
+          </div>
+        </button>
       </div>
 
       {/* =====================================================================
@@ -425,7 +597,7 @@ export function DashboardHome({
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-1.5 text-xs sm:text-sm text-slate-200 font-medium">
               <Clock className="w-4 h-4 text-cyan-400 shrink-0" />
-              <span>الصفقات المفتوحة</span>
+              <span>الصفقات الحية</span>
             </div>
             <ChevronLeft className="w-4 h-4 text-slate-400" />
           </div>
@@ -434,7 +606,7 @@ export function DashboardHome({
           </div>
           <div className="h-1 w-full rounded-full bg-slate-800 overflow-hidden">
             <div
-              className="h-full bg-gradient-to-r from-cyan-500 to-emerald-400 rounded-full transition-all"
+              className={`h-full bg-gradient-to-r ${barGradientClass} rounded-full transition-all`}
               style={{
                 width: `${Math.min(
                   100,
@@ -453,7 +625,7 @@ export function DashboardHome({
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-1.5 text-xs sm:text-sm text-slate-200 font-medium">
               <Trophy className="w-4 h-4 text-amber-400 shrink-0" />
-              <span>إجمالي الأرباح</span>
+              <span>إجمالي الأرباح الحية</span>
             </div>
             <ChevronLeft className="w-4 h-4 text-slate-400" />
           </div>
@@ -483,18 +655,16 @@ export function DashboardHome({
       <div className="glass-card rounded-2xl p-3.5 sm:p-4">
         <div className="flex items-center justify-between mb-2.5">
           <div className="flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-slate-200">
-            <List className="w-4 h-4 text-emerald-400" />
-            <span>آخر صفقة</span>
+            <List className={`w-4 h-4 ${primaryTextClass}`} />
+            <span>آخر صفقة مغلقة ({exchangeLabel})</span>
           </div>
         </div>
 
         {lastTrade ? (
           <div className="flex items-center justify-between gap-2 text-xs sm:text-sm">
             <div
-              className={`flex items-center gap-1.5 rounded-full px-3 py-1 font-semibold border ${
-                lastTrade.outcome === 'WIN'
-                  ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-300'
-                  : 'bg-rose-500/20 border-rose-400/40 text-rose-300'
+              className={`flex items-center gap-1.5 font-semibold ${
+                lastTrade.outcome === 'WIN' ? 'text-emerald-300' : 'text-rose-300'
               }`}
             >
               {lastTrade.outcome === 'WIN' ? (
@@ -517,7 +687,7 @@ export function DashboardHome({
 
             <div className="text-center">
               <div dir="ltr" className="font-semibold text-white font-[family-name:var(--font-jakarta)]">
-                {lastTrade.symbol.replace('USDT', '/USDT')}
+                {formatSymbolDisplay(lastTrade.symbol)}
               </div>
               <div className="text-[11px] text-slate-400 tabular-nums">{lastTrade.leverage}x</div>
             </div>
@@ -529,7 +699,7 @@ export function DashboardHome({
           </div>
         ) : (
           <div className="text-center py-2 text-xs text-slate-400">
-            لا توجد صفقات مغلقة مسجلة بعد — ستظهر هنا النتائج الفعلية من Binance فور إغلاق أول صفقة.
+            لا توجد صفقات حية مغلقة مسجلة بعد على {exchangeLabel} — التداول الورقي الذاتي يعمل ويسجل نتائجه باستمرار.
           </div>
         )}
       </div>

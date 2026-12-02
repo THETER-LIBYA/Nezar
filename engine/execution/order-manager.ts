@@ -1,18 +1,26 @@
 import crypto from 'node:crypto';
 import { getSupabaseServiceClient } from '@/lib/supabase/server';
-import { floorToStep, formatByStep, roundToTick } from '../binance/filters';
-import { BinanceApiError, type BinanceFuturesRestClient } from '../binance/rest-client';
+import { floorToStep, formatByStep, getContractMultiplier, roundToTick } from '../binance/filters';
+import { BinanceApiError } from '../binance/rest-client';
 import type { UserOrderTradeUpdate } from '../binance/ws-manager';
+import type { ExchangeRestClient } from '../exchange/types';
 import { dispatchNotification } from '../notifications/push-service';
 import { ExecutionCostCalibrator } from '../risk/risk-engine';
 import type {
   ContractSpec,
+  ExchangeId,
   OpenPositionState,
   PositionIntelligenceEvaluation,
   RiskEvaluation,
   SignalCandidate,
 } from '../types';
 import { logEvent } from '../utils/logger';
+
+function isExchangeApiRejection(err: unknown): boolean {
+  if (err instanceof BinanceApiError) return true;
+  if (err instanceof Error && err.name === 'MexcApiError') return true;
+  return false;
+}
 
 export class OrderExecutionManager {
   private pendingSymbols = new Set<string>();
@@ -21,8 +29,11 @@ export class OrderExecutionManager {
   private closedTradeSnapshots = new Map<string, OpenPositionState>();
   private readonly costCalibrator = new ExecutionCostCalibrator();
   private reconciling = false;
+  public readonly exchangeId: ExchangeId;
 
-  constructor(private readonly restClient: BinanceFuturesRestClient) {}
+  constructor(private readonly restClient: ExchangeRestClient, exchangeId?: ExchangeId) {
+    this.exchangeId = exchangeId ?? restClient.exchangeId ?? 'binance';
+  }
 
   public isReconciling(): boolean {
     return this.reconciling;
@@ -66,11 +77,12 @@ export class OrderExecutionManager {
   public updateMarkPrice(symbol: string, markPrice: number): void {
     const pos = this.openPositions.get(symbol);
     if (!pos || pos.entryPrice <= 0) return;
+    const contractMult = pos.contractSize && pos.contractSize > 0 ? pos.contractSize : 1;
     pos.markPrice = markPrice;
     pos.unrealizedPnl =
       pos.direction === 'LONG'
-        ? (markPrice - pos.entryPrice) * pos.quantity
-        : (pos.entryPrice - markPrice) * pos.quantity;
+        ? (markPrice - pos.entryPrice) * pos.quantity * contractMult
+        : (pos.entryPrice - markPrice) * pos.quantity * contractMult;
 
     const excursionPct =
       pos.direction === 'LONG'
@@ -103,8 +115,13 @@ export class OrderExecutionManager {
         reversal_probability: evalRes.reversalProbability,
         reversal_risk_level: evalRes.riskLevel,
       })
+      .eq('exchange_id', this.exchangeId)
       .eq('symbol', evalRes.symbol)
       .in('status', ['OPEN', 'PARTIAL_TP']);
+  }
+
+  public async reconcileWithExchange(specs?: Map<string, ContractSpec>): Promise<OpenPositionState[]> {
+    return this.reconcileWithBinance(specs);
   }
 
   public async reconcileWithBinance(specs?: Map<string, ContractSpec>): Promise<OpenPositionState[]> {
@@ -120,18 +137,33 @@ export class OrderExecutionManager {
       const dbMetaBySymbol = new Map<string, Partial<OpenPositionState>>();
 
       if (supabase && binancePositions.some((bp) => !this.openPositions.has(bp.symbol))) {
-        const { data: dbOpenRows } = await supabase
+        let { data: dbOpenRows, error: dbOpenErr } = await supabase
           .from('positions')
           .select(
-            'symbol, signal_id, quantity, remaining_quantity, entry_price, stop_loss_price, take_profit_1_price, take_profit_2_price, tp1_filled, peak_gross_pnl, peak_net_pnl, trailing_floor_net_pnl, opened_at'
+            'exchange_id, symbol, signal_id, quantity, remaining_quantity, contract_size, entry_price, stop_loss_price, take_profit_1_price, take_profit_2_price, tp1_filled, peak_gross_pnl, peak_net_pnl, trailing_floor_net_pnl, opened_at'
           )
+          .eq('exchange_id', this.exchangeId)
           .in('status', ['OPEN', 'PARTIAL_TP', 'CLOSING']);
 
-        if (dbOpenRows) {
+        if (this.exchangeId === 'binance' && (dbOpenErr || !dbOpenRows || dbOpenRows.length === 0)) {
+          const legacyOpen = await supabase
+            .from('positions')
+            .select(
+              'symbol, signal_id, quantity, remaining_quantity, entry_price, stop_loss_price, take_profit_1_price, take_profit_2_price, tp1_filled, peak_gross_pnl, peak_net_pnl, trailing_floor_net_pnl, opened_at'
+            )
+            .in('status', ['OPEN', 'PARTIAL_TP', 'CLOSING']);
+          dbOpenErr = legacyOpen.error;
+          dbOpenRows = (legacyOpen.data ?? []).filter(
+            (r: Record<string, unknown>) => !r.exchange_id || r.exchange_id === 'binance'
+          ) as typeof dbOpenRows;
+        }
+
+        if (!dbOpenErr && dbOpenRows) {
           for (const row of dbOpenRows) {
             const sym = String(row.symbol);
             const meta: Partial<OpenPositionState> = {
               signalId: row.signal_id ?? undefined,
+              contractSize: row.contract_size ? Number(row.contract_size) : undefined,
               initialQuantity: Number(row.quantity) || undefined,
               stopLossPrice: row.stop_loss_price ? Number(row.stop_loss_price) : undefined,
               takeProfit1Price: row.take_profit_1_price ? Number(row.take_profit_1_price) : undefined,
@@ -165,12 +197,23 @@ export class OrderExecutionManager {
             }
 
             if (row.opened_at) {
-              const { data: fillsRows } = await supabase
+              let { data: fillsRows, error: fillsErr } = await supabase
                 .from('fills')
                 .select('binance_trade_id, commission, realized_pnl')
+                .eq('exchange_id', this.exchangeId)
                 .eq('symbol', sym)
                 .gte('trade_time', new Date(new Date(row.opened_at).getTime() - 5000).toISOString());
-              if (fillsRows && fillsRows.length > 0) {
+
+              if (this.exchangeId === 'binance' && (fillsErr || !fillsRows || fillsRows.length === 0)) {
+                const legacyFills = await supabase
+                  .from('fills')
+                  .select('binance_trade_id, commission, realized_pnl')
+                  .eq('symbol', sym)
+                  .gte('trade_time', new Date(new Date(row.opened_at).getTime() - 5000).toISOString());
+                fillsErr = legacyFills.error;
+                fillsRows = legacyFills.data;
+              }
+              if (!fillsErr && fillsRows && fillsRows.length > 0) {
                 const ids: number[] = [];
                 let commSum = 0;
                 let pnlSum = 0;
@@ -208,6 +251,8 @@ export class OrderExecutionManager {
 
         const mergedPos: OpenPositionState = {
           ...bp,
+          exchangeId: this.exchangeId,
+          contractSize: bp.contractSize ?? existing?.contractSize ?? hydrated?.contractSize ?? getContractMultiplier(spec),
           initialQuantity: existing?.initialQuantity ?? hydrated?.initialQuantity ?? bp.quantity,
           stopLossPrice: slOrder?.stopPrice ?? existing?.stopLossPrice ?? hydrated?.stopLossPrice,
           takeProfit1Price: existing?.takeProfit1Price ?? hydrated?.takeProfit1Price,
@@ -267,14 +312,20 @@ export class OrderExecutionManager {
               symbol: bp.symbol,
               side: exitSide,
               type: 'STOP_MARKET',
+              quantity: formatByStep(floorToStep(bp.quantity, stepStr), stepStr),
               stopPrice: formatByStep(restoredSl, tickStr),
               closePosition: true,
               workingType: 'MARK_PRICE',
               newClientOrderId: slClientId,
+              direction: bp.direction,
+              marginType: bp.marginType,
+              leverage: bp.leverage,
+              contractSize: mergedPos.contractSize,
             });
             mergedPos.stopLossPrice = restoredSl;
             if (supabase) {
               await supabase.from('orders').insert({
+                exchange_id: this.exchangeId,
                 signal_id: mergedPos.signalId ?? null,
                 binance_order_id: slResp.orderId,
                 client_order_id: slClientId,
@@ -289,7 +340,8 @@ export class OrderExecutionManager {
               });
             }
           } catch (restoreErr) {
-            logEvent('FATAL', 'order_manager', 'Failed to restore missing Stop Loss on Binance; executing emergency close', {
+            logEvent('FATAL', 'order_manager', 'Failed to restore missing Stop Loss on exchange; executing emergency close', {
+              exchangeId: this.exchangeId,
               symbol: bp.symbol,
               error: restoreErr instanceof Error ? restoreErr.message : String(restoreErr),
             });
@@ -297,7 +349,8 @@ export class OrderExecutionManager {
               bp.symbol,
               exitSide,
               formatByStep(floorToStep(bp.quantity, stepStr), stepStr),
-              spec
+              spec,
+              bp.direction
             );
             if (closedEmergency) {
               this.closedTradeSnapshots.set(bp.symbol, mergedPos);
@@ -322,6 +375,7 @@ export class OrderExecutionManager {
         const { data: dbOpen } = await supabase
           .from('positions')
           .select('id, symbol, remaining_quantity')
+          .eq('exchange_id', this.exchangeId)
           .in('status', ['OPEN', 'PARTIAL_TP', 'CLOSING']);
 
         if (dbOpen) {
@@ -370,15 +424,17 @@ export class OrderExecutionManager {
     const entrySide = signal.direction === 'LONG' ? 'BUY' : 'SELL';
     const exitSide = signal.direction === 'LONG' ? 'SELL' : 'BUY';
     const qtyStr = formatByStep(risk.quantity, spec.stepSizeStr);
+    const contractMult = getContractMultiplier(spec);
 
     const supabase = getSupabaseServiceClient();
 
     try {
       await this.restClient.setMarginType(signal.symbol, risk.marginType);
-      await this.restClient.setLeverage(signal.symbol, risk.leverage);
+      await this.restClient.setLeverage(signal.symbol, risk.leverage, spec);
 
       if (supabase) {
         await supabase.from('orders').insert({
+          exchange_id: this.exchangeId,
           signal_id: signal.id,
           client_order_id: entryClientId,
           symbol: signal.symbol,
@@ -392,6 +448,7 @@ export class OrderExecutionManager {
 
         await supabase.from('ml_features').upsert(
           {
+            exchange_id: this.exchangeId,
             signal_id: signal.id,
             symbol: signal.symbol,
             candle_close_time: new Date(signal.candleCloseTime).toISOString(),
@@ -399,7 +456,7 @@ export class OrderExecutionManager {
             direction: signal.direction,
             features: signal.features,
           },
-          { onConflict: 'symbol,candle_close_time,strategy,direction' }
+          { onConflict: 'exchange_id,symbol,candle_close_time,strategy,direction' }
         );
       }
 
@@ -411,10 +468,15 @@ export class OrderExecutionManager {
           type: 'MARKET',
           quantity: qtyStr,
           newClientOrderId: entryClientId,
+          direction: signal.direction,
+          marginType: risk.marginType,
+          leverage: risk.leverage,
+          contractSize: contractMult,
         });
       } catch (err) {
-        if (!(err instanceof BinanceApiError)) {
-          logEvent('WARN', 'order_manager', 'Uncertain network response on entry; querying Binance by clientOrderId', {
+        if (!isExchangeApiRejection(err)) {
+          logEvent('WARN', 'order_manager', 'Uncertain network response on entry; querying exchange by clientOrderId', {
+            exchangeId: this.exchangeId,
             symbol: signal.symbol,
             clientOrderId: entryClientId,
           });
@@ -436,6 +498,7 @@ export class OrderExecutionManager {
             avg_fill_price: avgPrice,
             status: orderResp.status,
           })
+          .eq('exchange_id', this.exchangeId)
           .eq('client_order_id', entryClientId);
       }
 
@@ -455,13 +518,13 @@ export class OrderExecutionManager {
         const canSplitActual =
           halfQty >= spec.minQty &&
           remQty >= spec.minQty &&
-          halfQty * avgPrice >= spec.minNotional &&
-          remQty * avgPrice >= spec.minNotional;
+          halfQty * contractMult * avgPrice >= spec.minNotional &&
+          remQty * contractMult * avgPrice >= spec.minNotional;
         actualTp1Qty = canSplitActual ? halfQty : 0;
         actualTp2Qty = canSplitActual ? remQty : floorToStep(executedQty, stepStr);
       }
 
-      // 1. Place hard STOP_MARKET protection on Binance
+      // 1. Place hard STOP_MARKET protection on exchange
       const slPrice = roundToTick(signal.stopPrice, spec.tickSizeStr, 'nearest');
       const slClientId = `NQS_${shortId}_SL`;
       try {
@@ -469,13 +532,19 @@ export class OrderExecutionManager {
           symbol: signal.symbol,
           side: exitSide,
           type: 'STOP_MARKET',
+          quantity: formatByStep(floorToStep(executedQty, spec.stepSizeStr), spec.stepSizeStr),
           stopPrice: formatByStep(slPrice, spec.tickSizeStr),
           closePosition: true,
           workingType: 'MARK_PRICE',
           newClientOrderId: slClientId,
+          direction: signal.direction,
+          marginType: risk.marginType,
+          leverage: risk.leverage,
+          contractSize: contractMult,
         });
         if (supabase) {
           await supabase.from('orders').insert({
+            exchange_id: this.exchangeId,
             signal_id: signal.id,
             binance_order_id: slResp.orderId,
             client_order_id: slClientId,
@@ -491,6 +560,7 @@ export class OrderExecutionManager {
         }
       } catch (slErr) {
         logEvent('FATAL', 'order_manager', 'Failed to place protective Stop Loss; closing position immediately', {
+          exchangeId: this.exchangeId,
           symbol: signal.symbol,
           error: slErr instanceof Error ? slErr.message : String(slErr),
         });
@@ -498,7 +568,8 @@ export class OrderExecutionManager {
           signal.symbol,
           exitSide,
           formatByStep(floorToStep(executedQty, spec.stepSizeStr), spec.stepSizeStr),
-          spec
+          spec,
+          signal.direction
         );
         return { success: false, reason: 'Protective Stop Loss failed; position closed for safety.' };
       }
@@ -517,9 +588,14 @@ export class OrderExecutionManager {
             reduceOnly: true,
             workingType: 'MARK_PRICE',
             newClientOrderId: tp1ClientId,
+            direction: signal.direction,
+            marginType: risk.marginType,
+            leverage: risk.leverage,
+            contractSize: contractMult,
           });
           if (supabase) {
             await supabase.from('orders').insert({
+              exchange_id: this.exchangeId,
               signal_id: signal.id,
               binance_order_id: tp1Resp.orderId,
               client_order_id: tp1ClientId,
@@ -535,6 +611,7 @@ export class OrderExecutionManager {
           }
         } catch (e) {
           logEvent('WARN', 'order_manager', 'TP1 placement failed (SL remains active)', {
+            exchangeId: this.exchangeId,
             symbol: signal.symbol,
             error: e instanceof Error ? e.message : String(e),
           });
@@ -555,9 +632,14 @@ export class OrderExecutionManager {
             reduceOnly: true,
             workingType: 'MARK_PRICE',
             newClientOrderId: tp2ClientId,
+            direction: signal.direction,
+            marginType: risk.marginType,
+            leverage: risk.leverage,
+            contractSize: contractMult,
           });
           if (supabase) {
             await supabase.from('orders').insert({
+              exchange_id: this.exchangeId,
               signal_id: signal.id,
               binance_order_id: tp2Resp.orderId,
               client_order_id: tp2ClientId,
@@ -573,20 +655,23 @@ export class OrderExecutionManager {
           }
         } catch (e) {
           logEvent('WARN', 'order_manager', 'TP2 placement failed (SL remains active)', {
+            exchangeId: this.exchangeId,
             symbol: signal.symbol,
             error: e instanceof Error ? e.message : String(e),
           });
         }
       }
 
-      const actualNotional = executedQty * avgPrice;
+      const actualNotional = executedQty * contractMult * avgPrice;
       const entryCommissionEst = actualNotional * spec.takerCommissionRate;
       const entrySpreadHalfEst = risk.bidAskSpreadCost * 0.5 * (risk.quantity > 0 ? executedQty / risk.quantity : 1);
 
       const pos: OpenPositionState = {
+        exchangeId: this.exchangeId,
         symbol: signal.symbol,
         direction: signal.direction,
         positionSide: 'BOTH',
+        contractSize: contractMult,
         quantity: executedQty,
         initialQuantity: executedQty,
         entryPrice: avgPrice,
@@ -626,10 +711,12 @@ export class OrderExecutionManager {
 
       if (supabase) {
         await supabase.from('positions').insert({
+          exchange_id: this.exchangeId,
           symbol: signal.symbol,
           position_side: 'BOTH',
           direction: signal.direction,
           signal_id: signal.id,
+          contract_size: contractMult,
           quantity: executedQty,
           remaining_quantity: executedQty,
           entry_price: avgPrice,
@@ -645,6 +732,7 @@ export class OrderExecutionManager {
         });
 
         await supabase.from('execution_costs').insert({
+          exchange_id: this.exchangeId,
           signal_id: signal.id,
           symbol: signal.symbol,
           estimated_entry_fee: risk.estimatedEntryFee,
@@ -659,23 +747,23 @@ export class OrderExecutionManager {
       await dispatchNotification({
         eventType: 'TRADE_ENTRY',
         severity: 'INFO',
-        title: `دخول صفقة ${signal.direction} — ${signal.symbol}`,
+        title: `[${this.exchangeId.toUpperCase()}] دخول صفقة ${signal.direction} — ${signal.symbol}`,
         body: `السعر: ${avgPrice} | الرافعة: ${risk.leverage}x | احتمال ML: ${
           signal.calibratedProbability !== null
             ? `${(signal.calibratedProbability * 100).toFixed(1)}%`
             : 'N/A'
         }`,
-        metadata: { symbol: signal.symbol, direction: signal.direction, avgPrice, leverage: risk.leverage },
+        metadata: { exchangeId: this.exchangeId, symbol: signal.symbol, direction: signal.direction, avgPrice, leverage: risk.leverage },
       });
 
       return { success: true, orderId: orderResp.orderId };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      logEvent('ERROR', 'order_manager', 'Order entry failed', { symbol: signal.symbol, error: msg });
+      logEvent('ERROR', 'order_manager', 'Order entry failed', { exchangeId: this.exchangeId, symbol: signal.symbol, error: msg });
       await dispatchNotification({
         eventType: 'BINANCE_ERROR',
         severity: 'ERROR',
-        title: `فشل تنفيذ أمر ${signal.symbol}`,
+        title: `[${this.exchangeId.toUpperCase()}] فشل تنفيذ أمر ${signal.symbol}`,
         body: msg,
       });
       return { success: false, reason: msg };
@@ -720,10 +808,15 @@ export class OrderExecutionManager {
           symbol,
           side: exitSide,
           type: 'STOP_MARKET',
+          quantity: formatByStep(floorToStep(pos.quantity, spec.stepSizeStr), spec.stepSizeStr),
           stopPrice: formatByStep(roundedSl, spec.tickSizeStr),
           closePosition: true,
           workingType: 'MARK_PRICE',
           newClientOrderId: newSlClientId,
+          direction: pos.direction,
+          marginType: pos.marginType,
+          leverage: pos.leverage,
+          contractSize: pos.contractSize,
         });
 
         for (const old of oldSlOrders) {
@@ -733,6 +826,7 @@ export class OrderExecutionManager {
         pos.stopLossPrice = roundedSl;
         if (supabase) {
           await supabase.from('orders').insert({
+            exchange_id: this.exchangeId,
             signal_id: pos.signalId ?? null,
             binance_order_id: slResp.orderId,
             client_order_id: newSlClientId,
@@ -748,12 +842,14 @@ export class OrderExecutionManager {
           await supabase
             .from('positions')
             .update({ stop_loss_price: roundedSl })
+            .eq('exchange_id', this.exchangeId)
             .eq('symbol', symbol)
             .in('status', ['OPEN', 'PARTIAL_TP']);
         }
         return true;
       } catch (firstErr) {
         logEvent('WARN', 'order_manager', 'New SL placement alongside existing SL rejected; falling back to replace-with-guard', {
+          exchangeId: this.exchangeId,
           symbol,
           error: firstErr instanceof Error ? firstErr.message : String(firstErr),
         });
@@ -768,14 +864,20 @@ export class OrderExecutionManager {
             symbol,
             side: exitSide,
             type: 'STOP_MARKET',
+            quantity: formatByStep(floorToStep(pos.quantity, spec.stepSizeStr), spec.stepSizeStr),
             stopPrice: formatByStep(roundedSl, spec.tickSizeStr),
             closePosition: true,
             workingType: 'MARK_PRICE',
             newClientOrderId: retryId,
+            direction: pos.direction,
+            marginType: pos.marginType,
+            leverage: pos.leverage,
+            contractSize: pos.contractSize,
           });
           pos.stopLossPrice = roundedSl;
           if (supabase) {
             await supabase.from('orders').insert({
+              exchange_id: this.exchangeId,
               signal_id: pos.signalId ?? null,
               binance_order_id: slResp.orderId,
               client_order_id: retryId,
@@ -791,12 +893,14 @@ export class OrderExecutionManager {
             await supabase
               .from('positions')
               .update({ stop_loss_price: roundedSl })
+              .eq('exchange_id', this.exchangeId)
               .eq('symbol', symbol)
               .in('status', ['OPEN', 'PARTIAL_TP']);
           }
           return true;
         } catch (replaceErr) {
           logEvent('FATAL', 'order_manager', 'SL replacement failed after cancel; executing emergency market close', {
+            exchangeId: this.exchangeId,
             symbol,
             error: replaceErr instanceof Error ? replaceErr.message : String(replaceErr),
           });
@@ -805,7 +909,8 @@ export class OrderExecutionManager {
             symbol,
             exitSide,
             formatByStep(floorToStep(pos.quantity, stepStr), stepStr),
-            spec
+            spec,
+            pos.direction
           );
           return false;
         }
@@ -836,6 +941,7 @@ export class OrderExecutionManager {
       : '0.001';
     const minQty = spec ? (spec.marketMinQty > 0 ? spec.marketMinQty : spec.minQty) : 0.001;
     const minNotional = spec?.minNotional ?? 5;
+    const contractMult = pos.contractSize ?? getContractMultiplier(spec);
     const closeId = `NQS_${crypto.randomBytes(6).toString('hex')}_PCLS`;
     const supabase = getSupabaseServiceClient();
 
@@ -846,9 +952,9 @@ export class OrderExecutionManager {
 
       if (
         closeQty < minQty ||
-        closeQty * pos.markPrice < minNotional ||
+        closeQty * contractMult * pos.markPrice < minNotional ||
         remainingAfter < minQty ||
-        remainingAfter * pos.markPrice < minNotional
+        remainingAfter * contractMult * pos.markPrice < minNotional
       ) {
         const fullQty = floorToStep(pos.quantity, stepStr);
         if (fullQty < minQty) {
@@ -866,10 +972,15 @@ export class OrderExecutionManager {
           quantity: formatByStep(closeQty, stepStr),
           reduceOnly: true,
           newClientOrderId: closeId,
+          direction: pos.direction,
+          marginType: pos.marginType,
+          leverage: pos.leverage,
+          contractSize: contractMult,
         });
       } catch (placeErr) {
-        if (!(placeErr instanceof BinanceApiError)) {
+        if (!isExchangeApiRejection(placeErr)) {
           logEvent('WARN', 'order_manager', 'Uncertain network response on partial close; querying by clientOrderId', {
+            exchangeId: this.exchangeId,
             symbol,
             clientOrderId: closeId,
           });
@@ -887,6 +998,7 @@ export class OrderExecutionManager {
         pos.adaptivePartialTriggered = true;
         pos.quantity = Math.max(0, floorToStep(pos.quantity - executedQty, stepStr));
         logEvent('INFO', 'order_manager', 'Partial adaptive close executed', {
+          exchangeId: this.exchangeId,
           symbol,
           reason,
           executedQty,
@@ -895,6 +1007,7 @@ export class OrderExecutionManager {
 
         if (supabase) {
           await supabase.from('orders').insert({
+            exchange_id: this.exchangeId,
             signal_id: pos.signalId ?? null,
             binance_order_id: resp.orderId,
             client_order_id: closeId,
@@ -916,6 +1029,7 @@ export class OrderExecutionManager {
               status: pos.quantity > 0 ? 'PARTIAL_TP' : 'CLOSED',
               closed_at: pos.quantity === 0 ? new Date().toISOString() : null,
             })
+            .eq('exchange_id', this.exchangeId)
             .eq('symbol', symbol)
             .in('status', ['OPEN', 'PARTIAL_TP']);
         }
@@ -928,6 +1042,7 @@ export class OrderExecutionManager {
       return { executed: false, closedQty: 0 };
     } catch (err) {
       logEvent('ERROR', 'order_manager', 'Partial close failed', {
+        exchangeId: this.exchangeId,
         symbol,
         reason,
         error: err instanceof Error ? err.message : String(err),
@@ -967,10 +1082,15 @@ export class OrderExecutionManager {
           quantity: qtyStr,
           reduceOnly: true,
           newClientOrderId: closeId,
+          direction: pos.direction,
+          marginType: pos.marginType,
+          leverage: pos.leverage,
+          contractSize: pos.contractSize ?? getContractMultiplier(spec),
         });
       } catch (placeErr) {
-        if (!(placeErr instanceof BinanceApiError)) {
+        if (!isExchangeApiRejection(placeErr)) {
           logEvent('WARN', 'order_manager', 'Uncertain network response on market close; querying clientOrderId', {
+            exchangeId: this.exchangeId,
             symbol,
             clientOrderId: closeId,
           });
@@ -984,6 +1104,7 @@ export class OrderExecutionManager {
       if (resp.status === 'FILLED' || Number(resp.executedQty) > 0) {
         this.costCalibrator.recordSlippage(symbol, pos.markPrice, fillPrice);
         logEvent('INFO', 'order_manager', 'Position closed via market order', {
+          exchangeId: this.exchangeId,
           symbol,
           reason,
           avgPrice: resp.avgPrice,
@@ -997,6 +1118,7 @@ export class OrderExecutionManager {
       return false;
     } catch (err) {
       logEvent('ERROR', 'order_manager', 'Failed to close position', {
+        exchangeId: this.exchangeId,
         symbol,
         reason,
         error: err instanceof Error ? err.message : String(err),
@@ -1017,9 +1139,11 @@ export class OrderExecutionManager {
     symbol: string,
     side: 'BUY' | 'SELL',
     qtyStr: string,
-    spec?: ContractSpec
+    spec?: ContractSpec,
+    direction?: 'LONG' | 'SHORT'
   ): Promise<boolean> {
     const emgId = `NQS_${crypto.randomBytes(6).toString('hex')}_EMG`;
+    const resolvedDir = direction ?? (side === 'SELL' ? 'LONG' : 'SHORT');
     try {
       let resp;
       try {
@@ -1030,9 +1154,11 @@ export class OrderExecutionManager {
           quantity: qtyStr,
           reduceOnly: true,
           newClientOrderId: emgId,
+          direction: resolvedDir,
+          contractSize: getContractMultiplier(spec),
         });
       } catch (err) {
-        if (!(err instanceof BinanceApiError)) {
+        if (!isExchangeApiRejection(err)) {
           resp = await this.restClient.queryOrderByClientId(symbol, emgId);
         } else {
           throw err;
@@ -1047,6 +1173,7 @@ export class OrderExecutionManager {
       return false;
     } catch (err) {
       logEvent('FATAL', 'order_manager', 'Emergency close failed', {
+        exchangeId: this.exchangeId,
         symbol,
         error: err instanceof Error ? err.message : String(err),
       });
@@ -1065,10 +1192,13 @@ export class OrderExecutionManager {
             symbol,
             side,
             type: 'STOP_MARKET',
+            quantity: qtyStr,
             stopPrice: formatByStep(fallbackPx, spec.tickSizeStr),
             closePosition: true,
             workingType: 'MARK_PRICE',
             newClientOrderId: `NQS_${crypto.randomBytes(5).toString('hex')}_FSL`,
+            direction: pos.direction,
+            contractSize: pos.contractSize ?? getContractMultiplier(spec),
           });
         }
       } catch {
@@ -1091,23 +1221,25 @@ export class OrderExecutionManager {
           avg_fill_price: ev.averagePrice,
           status: ev.orderStatus,
         })
+        .eq('exchange_id', this.exchangeId)
         .eq('client_order_id', ev.clientOrderId);
 
       if (ev.executionType === 'TRADE' && ev.lastFilledQty > 0 && ev.tradeId > 0) {
         await supabase.from('fills').upsert(
           {
+            exchange_id: this.exchangeId,
             binance_trade_id: ev.tradeId,
             symbol: ev.symbol,
             side: ev.side,
             price: ev.lastFilledPrice,
             qty: ev.lastFilledQty,
-            quote_qty: ev.lastFilledPrice * ev.lastFilledQty,
+            quote_qty: ev.lastFilledPrice * ev.lastFilledQty * getContractMultiplier(spec),
             commission: ev.commission,
             commission_asset: ev.commissionAsset,
             realized_pnl: ev.realizedProfit,
             trade_time: new Date(ev.tradeTime).toISOString(),
           },
-          { onConflict: 'symbol,binance_trade_id' }
+          { onConflict: 'exchange_id,symbol,binance_trade_id' }
         );
       }
     }
@@ -1151,10 +1283,15 @@ export class OrderExecutionManager {
             symbol: ev.symbol,
             side: exitSide,
             type: 'STOP_MARKET',
+            quantity: formatByStep(floorToStep(pos.quantity, spec.stepSizeStr), spec.stepSizeStr),
             stopPrice: formatByStep(beStop, spec.tickSizeStr),
             closePosition: true,
             workingType: 'MARK_PRICE',
             newClientOrderId: beClientId,
+            direction: pos.direction,
+            marginType: pos.marginType,
+            leverage: pos.leverage,
+            contractSize: pos.contractSize ?? getContractMultiplier(spec),
           });
           beslPlaced = true;
           beslOrderId = beslResp.orderId;
@@ -1165,6 +1302,7 @@ export class OrderExecutionManager {
           }
         } catch (firstErr) {
           logEvent('WARN', 'order_manager', 'BESL alongside existing SL rejected; canceling old SL and retrying', {
+            exchangeId: this.exchangeId,
             symbol: ev.symbol,
             error: firstErr instanceof Error ? firstErr.message : String(firstErr),
           });
@@ -1178,16 +1316,22 @@ export class OrderExecutionManager {
               symbol: ev.symbol,
               side: exitSide,
               type: 'STOP_MARKET',
+              quantity: formatByStep(floorToStep(pos.quantity, spec.stepSizeStr), spec.stepSizeStr),
               stopPrice: formatByStep(beStop, spec.tickSizeStr),
               closePosition: true,
               workingType: 'MARK_PRICE',
               newClientOrderId: retryClientId,
+              direction: pos.direction,
+              marginType: pos.marginType,
+              leverage: pos.leverage,
+              contractSize: pos.contractSize ?? getContractMultiplier(spec),
             });
             beslPlaced = true;
             beslOrderId = retryResp.orderId;
             beslStatus = retryResp.status;
           } catch (retryErr) {
             logEvent('FATAL', 'order_manager', 'BESL placement failed after TP1; checking exchange SL and emergency closing if unprotected', {
+              exchangeId: this.exchangeId,
               symbol: ev.symbol,
               error: retryErr instanceof Error ? retryErr.message : String(retryErr),
             });
@@ -1201,7 +1345,8 @@ export class OrderExecutionManager {
                   ev.symbol,
                   exitSide,
                   formatByStep(floorToStep(pos.quantity, stepStr), stepStr),
-                  spec
+                  spec,
+                  pos.direction
                 );
                 await this.reconcileWithBinance(specMap);
               } finally {
@@ -1215,6 +1360,7 @@ export class OrderExecutionManager {
           pos.stopLossPrice = beStop;
           if (supabase) {
             await supabase.from('orders').insert({
+              exchange_id: this.exchangeId,
               signal_id: pos.signalId ?? null,
               binance_order_id: beslOrderId,
               client_order_id: beClientId,
@@ -1236,6 +1382,7 @@ export class OrderExecutionManager {
                 remaining_quantity: pos.quantity,
                 stop_loss_price: beStop,
               })
+              .eq('exchange_id', this.exchangeId)
               .eq('symbol', ev.symbol)
               .in('status', ['OPEN', 'PARTIAL_TP']);
           }
@@ -1263,9 +1410,14 @@ export class OrderExecutionManager {
                     reduceOnly: true,
                     workingType: 'MARK_PRICE',
                     newClientOrderId: tp2ClientId,
+                    direction: pos.direction,
+                    marginType: pos.marginType,
+                    leverage: pos.leverage,
+                    contractSize: pos.contractSize ?? getContractMultiplier(spec),
                   });
                   if (supabase) {
                     await supabase.from('orders').insert({
+                      exchange_id: this.exchangeId,
                       signal_id: pos.signalId ?? null,
                       binance_order_id: tp2Resp.orderId,
                       client_order_id: tp2ClientId,
@@ -1281,6 +1433,7 @@ export class OrderExecutionManager {
                   }
                 } catch (tp2Err) {
                   logEvent('WARN', 'order_manager', 'TP2 re-attachment after TP1 failed (BESL remains active)', {
+                    exchangeId: this.exchangeId,
                     symbol: ev.symbol,
                     error: tp2Err instanceof Error ? tp2Err.message : String(tp2Err),
                   });
@@ -1292,7 +1445,7 @@ export class OrderExecutionManager {
           await dispatchNotification({
             eventType: 'TP_HIT',
             severity: 'SUCCESS',
-            title: `تحقق الهدف الأول — ${ev.symbol}`,
+            title: `[${this.exchangeId.toUpperCase()}] تحقق الهدف الأول — ${ev.symbol}`,
             body: `تم تأمين الجزء المتبقي عند نقطة التعادل (${beStop}).`,
           });
         }
@@ -1309,6 +1462,7 @@ export class OrderExecutionManager {
           await supabase
             .from('positions')
             .update({ remaining_quantity: pos.quantity, status: 'PARTIAL_TP' })
+            .eq('exchange_id', this.exchangeId)
             .eq('symbol', ev.symbol)
             .in('status', ['OPEN', 'PARTIAL_TP']);
         }
@@ -1337,7 +1491,7 @@ export class OrderExecutionManager {
         this.closedTradeSnapshots.delete(ev.symbol);
 
         const openedAtMs = snap?.openedAt ?? ev.tradeTime;
-        // Phase 2: Reconcile exact entry + partial + final fills & commissions + actual FUNDING_FEE from Binance REST
+        // Phase 2: Reconcile exact entry + partial + final fills & commissions + actual FUNDING_FEE from exchange REST
         let totalGrossPnl = snap?.realizedPnlAccumulated ?? ev.realizedProfit;
         let totalCommission = snap?.totalCommissionPaid ?? 0;
         let fundingFeeCost = snap?.fundingFeesPaid ?? 0;
@@ -1380,7 +1534,7 @@ export class OrderExecutionManager {
                   r.time <= ev.tradeTime + 60_000
               )
               .reduce((sum, r) => sum + r.income, 0);
-            // Negative Binance income = funding fee paid (positive cost)
+            // Negative exchange income = funding fee paid (positive cost)
             fundingFeeCost = Number((-netFundingIncome).toFixed(6));
           }
         } else {
@@ -1436,6 +1590,7 @@ export class OrderExecutionManager {
           const { data: tradeRow } = await supabase
             .from('trade_history')
             .insert({
+              exchange_id: this.exchangeId,
               signal_id: snap?.signalId ?? null,
               symbol: ev.symbol,
               strategy: snap?.strategy ?? 'LIQUIDITY_HARVEST',
@@ -1477,6 +1632,7 @@ export class OrderExecutionManager {
                 actual_total_commission: Number(totalCommission.toFixed(6)),
                 actual_slippage_bps: Number((((snap.entrySlippageBps ?? 0) + exitSlippageBps) / 2).toFixed(3)),
               })
+              .eq('exchange_id', this.exchangeId)
               .eq('signal_id', snap.signalId);
 
             // Continuous Learning Feedback: strictly label the exact ml_features row belonging to this trade via signal_id
@@ -1491,6 +1647,7 @@ export class OrderExecutionManager {
             const { data: labeledRows } = await supabase
               .from('ml_features')
               .update(labelPayload)
+              .eq('exchange_id', this.exchangeId)
               .eq('signal_id', snap.signalId)
               .is('label', null)
               .select('id');
@@ -1499,6 +1656,7 @@ export class OrderExecutionManager {
               await supabase
                 .from('ml_features')
                 .update(labelPayload)
+                .eq('exchange_id', this.exchangeId)
                 .eq('symbol', ev.symbol)
                 .eq('candle_close_time', new Date(snap.signalCandleCloseTime).toISOString())
                 .is('label', null);
@@ -1509,7 +1667,7 @@ export class OrderExecutionManager {
         await dispatchNotification({
           eventType: netPnl >= 0 ? 'TRADE_EXIT' : 'SL_HIT',
           severity: netPnl >= 0 ? 'SUCCESS' : 'WARNING',
-          title: `إغلاق صفقة ${ev.symbol}`,
+          title: `[${this.exchangeId.toUpperCase()}] إغلاق صفقة ${ev.symbol}`,
           body: `صافي النتيجة: ${netPnl >= 0 ? '+' : ''}${netPnl.toFixed(4)} USDT`,
         });
       }

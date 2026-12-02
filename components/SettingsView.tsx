@@ -12,9 +12,10 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import { usePWAInstall } from '@/hooks/usePWAInstall';
-import type { DashboardData, DashboardSettings } from './types';
+import type { DashboardData, DashboardSettings, ExchangeId } from './types';
 
 interface SettingsViewProps {
+  exchangeId: ExchangeId;
   data: DashboardData;
   onRefresh: () => Promise<void>;
   onEmergencyStop: () => Promise<void>;
@@ -31,11 +32,20 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
   return outputArray;
 }
 
-export function SettingsView({ data, onRefresh, onEmergencyStop }: SettingsViewProps) {
-  const [apiKey, setApiKey] = useState('');
-  const [apiSecret, setApiSecret] = useState('');
-  const [verifying, setVerifying] = useState(false);
-  const [verifyMsg, setVerifyMsg] = useState<{ ok: boolean; text: string } | null>(null);
+export function SettingsView({ exchangeId, data, onRefresh, onEmergencyStop }: SettingsViewProps) {
+  const exchangeLabel = exchangeId === 'mexc' ? 'MEXC' : 'Binance';
+
+  // Binance API form state
+  const [binanceKey, setBinanceKey] = useState('');
+  const [binanceSecret, setBinanceSecret] = useState('');
+  const [verifyingBinance, setVerifyingBinance] = useState(false);
+  const [binanceMsg, setBinanceMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // MEXC API form state
+  const [mexcKey, setMexcKey] = useState('');
+  const [mexcSecret, setMexcSecret] = useState('');
+  const [verifyingMexc, setVerifyingMexc] = useState(false);
+  const [mexcMsg, setMexcMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [form, setForm] = useState<DashboardSettings>(data.settings);
   const [saving, setSaving] = useState(false);
@@ -45,15 +55,32 @@ export function SettingsView({ data, onRefresh, onEmergencyStop }: SettingsViewP
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIosHelp, setShowIosHelp] = useState(false);
 
-  const handleVerifyBinance = async (e: React.FormEvent) => {
+  const [prevExchange, setPrevExchange] = useState(exchangeId);
+  const [prevSettingsRef, setPrevSettingsRef] = useState(data.settings);
+  if (prevExchange !== exchangeId || prevSettingsRef !== data.settings) {
+    setPrevExchange(exchangeId);
+    setPrevSettingsRef(data.settings);
+    setForm(data.settings);
+    if (prevExchange !== exchangeId) {
+      setSaveMsg(null);
+    }
+  }
+
+  const handleVerifyExchange = async (targetExchange: ExchangeId, e: React.FormEvent) => {
     e.preventDefault();
-    setVerifying(true);
-    setVerifyMsg(null);
+    const isMexc = targetExchange === 'mexc';
+    const apiKey = isMexc ? mexcKey : binanceKey;
+    const apiSecret = isMexc ? mexcSecret : binanceSecret;
+    const setBusy = isMexc ? setVerifyingMexc : setVerifyingBinance;
+    const setMsg = isMexc ? setMexcMsg : setBinanceMsg;
+
+    setBusy(true);
+    setMsg(null);
     try {
-      const resp = await fetch('/api/binance/verify', {
+      const resp = await fetch('/api/exchanges/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ apiKey, apiSecret, saveEncrypted: true }),
+        body: JSON.stringify({ exchange: targetExchange, apiKey, apiSecret, saveEncrypted: true }),
       });
       const json = (await resp.json()) as {
         ok: boolean;
@@ -65,32 +92,42 @@ export function SettingsView({ data, onRefresh, onEmergencyStop }: SettingsViewP
           canTrade: boolean;
           ipRestricted?: boolean;
           serverEgressIp?: string | null;
+          capabilities?: { executionSupported?: boolean; diagnosticNote?: string };
         };
       };
       if (!json.ok) {
-        setVerifyMsg({ ok: false, text: json.error ?? 'فشل التحقق من مفاتيح Binance.' });
+        setMsg({ ok: false, text: json.error ?? `فشل التحقق من مفاتيح ${targetExchange.toUpperCase()}.` });
       } else {
         const ipNote = json.verification?.serverEgressIp
           ? ` | IP الخادم: ${json.verification.serverEgressIp}`
           : '';
-        setVerifyMsg({
+        const capNote =
+          isMexc && json.verification?.capabilities?.executionSupported === false
+            ? ' | تنبيه: تنفيذ OpenAPI مقيّد حالياً؛ التداول الورقي وML نشطان.'
+            : '';
+        setMsg({
           ok: true,
-          text: `تم التحقق بنجاح! الرصيد: ${json.verification?.totalWalletBalance.toFixed(2)} USDT${ipNote}${
+          text: `تم ربط ${targetExchange.toUpperCase()} بنجاح! الرصيد: ${json.verification?.totalWalletBalance.toFixed(2)} USDT${ipNote}${capNote}${
             json.savedToSupabase
-              ? ' — تم حفظ المفاتيح مشفرة في Supabase.'
+              ? ' — تم حفظ المفاتيح مشفرة.'
               : json.saveError
-                ? ` (ملاحظة الحفظ: ${json.saveError})`
+                ? ` (${json.saveError})`
                 : ''
           }`,
         });
-        setApiKey('');
-        setApiSecret('');
+        if (isMexc) {
+          setMexcKey('');
+          setMexcSecret('');
+        } else {
+          setBinanceKey('');
+          setBinanceSecret('');
+        }
         await onRefresh();
       }
     } catch (err) {
-      setVerifyMsg({ ok: false, text: err instanceof Error ? err.message : 'خطأ في الاتصال' });
+      setMsg({ ok: false, text: err instanceof Error ? err.message : 'خطأ في الاتصال' });
     } finally {
-      setVerifying(false);
+      setBusy(false);
     }
   };
 
@@ -102,13 +139,13 @@ export function SettingsView({ data, onRefresh, onEmergencyStop }: SettingsViewP
       const resp = await fetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(form),
+        body: JSON.stringify({ exchange: exchangeId, ...form }),
       });
       const json = (await resp.json()) as { ok: boolean; error?: string };
       if (!json.ok) {
         setSaveMsg(`تعذر الحفظ: ${json.error}`);
       } else {
-        setSaveMsg('تم حفظ إعدادات المخاطر والاستراتيجية بنجاح.');
+        setSaveMsg(`تم حفظ إعدادات المخاطر والاستراتيجية لمنصة ${exchangeLabel} بنجاح.`);
         await onRefresh();
       }
     } catch (err) {
@@ -176,23 +213,31 @@ export function SettingsView({ data, onRefresh, onEmergencyStop }: SettingsViewP
     );
   };
 
+  const binanceMasked =
+    data.connectionsSummary?.binance?.api_key_masked ?? (exchangeId === 'binance' ? data.maskedKey : undefined);
+  const mexcMasked =
+    data.connectionsSummary?.mexc?.api_key_masked ?? (exchangeId === 'mexc' ? data.maskedKey : undefined);
+
   return (
     <div className="space-y-4 pb-6">
-      {/* Binance API Connection & Security Verification */}
-      <form onSubmit={handleVerifyBinance} className="glass-card rounded-2xl p-4 space-y-3">
+      {/* 1. Binance USD-M Futures API Connection */}
+      <form
+        onSubmit={(e) => void handleVerifyExchange('binance', e)}
+        className="glass-card rounded-2xl p-4 space-y-3"
+      >
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <KeyRound className="w-5 h-5 text-amber-400" />
+            <KeyRound className="w-5 h-5 text-[#F3BA2F]" />
             <div>
               <h2 className="text-sm sm:text-base font-bold text-white">ربط حساب Binance USDⓈ-M Futures</h2>
               <p className="text-[11px] text-slate-400">
-                تشفير AES-256-GCM · يرفض المفاتيح ذات صلاحية السحب تلقائياً
+                تشفير AES-256-GCM مستقل · يرفض صلاحية السحب تلقائياً
               </p>
             </div>
           </div>
-          {data.maskedKey && (
+          {binanceMasked && (
             <span dir="ltr" className="text-[11px] font-mono text-emerald-300">
-              {data.maskedKey}
+              {binanceMasked}
             </span>
           )}
         </div>
@@ -200,8 +245,8 @@ export function SettingsView({ data, onRefresh, onEmergencyStop }: SettingsViewP
         <div className="space-y-2">
           <input
             type="text"
-            value={apiKey}
-            onChange={(e) => setApiKey(e.target.value)}
+            value={binanceKey}
+            onChange={(e) => setBinanceKey(e.target.value)}
             placeholder="Binance Futures API Key"
             dir="ltr"
             required
@@ -209,8 +254,8 @@ export function SettingsView({ data, onRefresh, onEmergencyStop }: SettingsViewP
           />
           <input
             type="password"
-            value={apiSecret}
-            onChange={(e) => setApiSecret(e.target.value)}
+            value={binanceSecret}
+            onChange={(e) => setBinanceSecret(e.target.value)}
             placeholder="Binance Futures API Secret"
             dir="ltr"
             required
@@ -218,33 +263,103 @@ export function SettingsView({ data, onRefresh, onEmergencyStop }: SettingsViewP
           />
         </div>
 
-        {verifyMsg && (
+        {binanceMsg && (
           <div
             className={`rounded-xl p-2.5 text-xs border ${
-              verifyMsg.ok
+              binanceMsg.ok
                 ? 'bg-emerald-950/50 border-emerald-500/40 text-emerald-200'
                 : 'bg-rose-950/50 border-rose-500/40 text-rose-200'
             }`}
           >
-            {verifyMsg.text}
+            {binanceMsg.text}
           </div>
         )}
 
         <button
           type="submit"
-          disabled={verifying}
+          disabled={verifyingBinance}
           className="w-full flex items-center justify-center gap-2 rounded-xl bg-emerald-500/20 border border-emerald-400/40 py-2.5 text-xs font-bold text-emerald-200 hover:bg-emerald-500/30 min-h-[44px]"
         >
           <ShieldCheck className="w-4 h-4" />
-          <span>{verifying ? 'جاري التحقق وتشفير المفاتيح...' : 'فحص الصلاحيات وحفظ الربط'}</span>
+          <span>{verifyingBinance ? 'جاري التحقق من Binance...' : 'فحص وحفظ مفتاح Binance'}</span>
         </button>
       </form>
 
-      {/* Risk Engine & Strategy Controls */}
+      {/* 2. MEXC Futures API Connection */}
+      <form
+        onSubmit={(e) => void handleVerifyExchange('mexc', e)}
+        className="glass-card-cyan rounded-2xl p-4 space-y-3"
+      >
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <KeyRound className="w-5 h-5 text-sky-400" />
+            <div>
+              <h2 className="text-sm sm:text-base font-bold text-white">ربط حساب MEXC Futures</h2>
+              <p className="text-[11px] text-slate-400">
+                تشفير مستقل · فحص قدرات OpenAPI ومضاعفات العقود تلقائياً
+              </p>
+            </div>
+          </div>
+          {mexcMasked && (
+            <span dir="ltr" className="text-[11px] font-mono text-sky-300">
+              {mexcMasked}
+            </span>
+          )}
+        </div>
+
+        <div className="space-y-2">
+          <input
+            type="text"
+            value={mexcKey}
+            onChange={(e) => setMexcKey(e.target.value)}
+            placeholder="MEXC Futures API Key"
+            dir="ltr"
+            required
+            className="w-full rounded-xl bg-slate-950/80 border border-slate-800 px-3 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-sky-400"
+          />
+          <input
+            type="password"
+            value={mexcSecret}
+            onChange={(e) => setMexcSecret(e.target.value)}
+            placeholder="MEXC Futures API Secret"
+            dir="ltr"
+            required
+            className="w-full rounded-xl bg-slate-950/80 border border-slate-800 px-3 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-sky-400"
+          />
+        </div>
+
+        {mexcMsg && (
+          <div
+            className={`rounded-xl p-2.5 text-xs border ${
+              mexcMsg.ok
+                ? 'bg-sky-950/60 border-sky-400/40 text-sky-200'
+                : 'bg-rose-950/50 border-rose-500/40 text-rose-200'
+            }`}
+          >
+            {mexcMsg.text}
+          </div>
+        )}
+
+        <button
+          type="submit"
+          disabled={verifyingMexc}
+          className="w-full flex items-center justify-center gap-2 rounded-xl bg-[#1972ff]/25 border border-sky-400/45 py-2.5 text-xs font-bold text-sky-200 hover:bg-[#1972ff]/35 min-h-[44px]"
+        >
+          <ShieldCheck className="w-4 h-4" />
+          <span>{verifyingMexc ? 'جاري التحقق من MEXC...' : 'فحص وحفظ مفتاح MEXC'}</span>
+        </button>
+      </form>
+
+      {/* 3. Exchange-Scoped Risk Engine & Strategy Controls */}
       <form onSubmit={handleSaveSettings} className="glass-card-cyan rounded-2xl p-4 space-y-3">
-        <div className="flex items-center gap-2">
-          <SlidersHorizontal className="w-5 h-5 text-cyan-400" />
-          <h3 className="text-sm sm:text-base font-bold text-white">إعدادات المخاطر والاستراتيجية</h3>
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <SlidersHorizontal className="w-5 h-5 text-cyan-400" />
+            <h3 className="text-sm sm:text-base font-bold text-white">
+              إعدادات المخاطر والاستراتيجية ({exchangeLabel})
+            </h3>
+          </div>
+          <span className="text-[11px] text-slate-400">مستقلة لكل منصة</span>
         </div>
 
         <div className="grid grid-cols-2 gap-3 text-xs">
@@ -362,7 +477,7 @@ export function SettingsView({ data, onRefresh, onEmergencyStop }: SettingsViewP
           className="w-full flex items-center justify-center gap-2 rounded-xl bg-cyan-500/20 border border-cyan-400/40 py-2.5 text-xs font-bold text-cyan-200 hover:bg-cyan-500/30 min-h-[44px]"
         >
           <Save className="w-4 h-4" />
-          <span>{saving ? 'جاري الحفظ...' : 'حفظ إعدادات المحرك'}</span>
+          <span>{saving ? 'جاري الحفظ...' : `حفظ إعدادات ${exchangeLabel}`}</span>
         </button>
       </form>
 
@@ -414,10 +529,10 @@ export function SettingsView({ data, onRefresh, onEmergencyStop }: SettingsViewP
       <div className="rounded-2xl bg-rose-950/35 border border-rose-500/40 p-4 space-y-2.5">
         <div className="flex items-center gap-2 text-rose-300">
           <ShieldAlert className="w-5 h-5" />
-          <h3 className="text-sm font-bold">إيقاف الطوارئ (Emergency Stop)</h3>
+          <h3 className="text-sm font-bold">إيقاف الطوارئ ({exchangeLabel} فقط)</h3>
         </div>
         <p className="text-xs text-rose-200/80">
-          يوقف التداول الآلي فوراً، ويغلق جميع الصفقات المفتوحة على المحرك لحماية رأس المال.
+          يوقف التداول الآلي الحقيقي ويغلق جميع الصفقات المفتوحة على منصة {exchangeLabel} فقط دون التأثير على المنصة الأخرى.
         </p>
         <button
           type="button"
@@ -425,7 +540,7 @@ export function SettingsView({ data, onRefresh, onEmergencyStop }: SettingsViewP
           className="w-full flex items-center justify-center gap-2 rounded-xl bg-rose-600/80 hover:bg-rose-600 py-2.5 text-xs font-bold text-white min-h-[44px]"
         >
           <OctagonAlert className="w-4 h-4" />
-          <span>تنفيذ الإيقاف الطارئ الآن</span>
+          <span>تنفيذ الإيقاف الطارئ على {exchangeLabel}</span>
         </button>
       </div>
     </div>

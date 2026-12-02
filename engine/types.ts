@@ -1,3 +1,5 @@
+export type ExchangeId = 'binance' | 'mexc';
+export type TradingMode = 'LIVE' | 'PAPER';
 export type Timeframe = '1m' | '5m' | '15m' | '1h' | '1d';
 export type Direction = 'LONG' | 'SHORT';
 export type StrategyType = 'MOMENTUM_HARVEST' | 'LIQUIDITY_REVERSAL';
@@ -11,6 +13,100 @@ export type EngineRunState =
   | 'PAUSED_RISK'
   | 'ERROR'
   | 'EMERGENCY_STOP';
+
+export interface ExchangeCapabilities {
+  exchangeId: ExchangeId;
+  restMarketReady: boolean;
+  accountReadReady: boolean;
+  futuresTradingVerified: boolean;
+  executionSupported: boolean;
+  withdrawDisabled: boolean;
+  positionMode: 'ONE_WAY' | 'HEDGE' | 'UNKNOWN';
+  supportedOrderTypes: string[];
+  supportsAttachSlTp: boolean;
+  supportsStandaloneStopOrders: boolean;
+  feeRatesAvailable: boolean;
+  diagnosticNote?: string;
+  probedAt: number;
+}
+
+export interface ExchangeMlStatus {
+  exchangeId: ExchangeId;
+  activeModelVersion: string;
+  lastTrainedAt: string | null;
+  lastTrainingStatus: 'IDLE' | 'TRAINING' | 'PROMOTED' | 'KEPT_CHAMPION' | 'WAITING_DATA' | 'ERROR';
+  lastTrainingReason: string;
+  samplesCount: number;
+  realTradeSamplesCount: number;
+  driftPsi: number;
+  driftStatus: 'OK' | 'WARNING' | 'CRITICAL';
+  dataQualityOk: boolean;
+  nextScheduledAt: number;
+}
+
+export interface PaperAccountSnapshot {
+  exchangeId: ExchangeId;
+  initialBalance: number;
+  walletBalance: number;
+  availableBalance: number;
+  realizedPnl: number;
+  unrealizedPnl: number;
+  totalCommission: number;
+  tradesCount: number;
+  winsCount: number;
+  lossesCount: number;
+  updatedAt: number;
+}
+
+export interface PaperPositionState {
+  id: string;
+  exchangeId: ExchangeId;
+  symbol: string;
+  strategy: StrategyType;
+  direction: Direction;
+  contractSize: number;
+  quantity: number;
+  entryPrice: number;
+  markPrice: number;
+  stopLossPrice: number;
+  takeProfit1Price: number;
+  takeProfit2Price: number;
+  tp1Filled: boolean;
+  leverage: number;
+  initialMargin: number;
+  unrealizedPnl: number;
+  peakNetPnl: number;
+  trailingFloorNetPnl: number | null;
+  signalId?: string;
+  modelVersion?: string;
+  mlPredictedProb?: number | null;
+  marketRegime?: MarketRegime;
+  openedAt: number;
+}
+
+export interface PaperTradeRecord {
+  id: string;
+  exchangeId: ExchangeId;
+  symbol: string;
+  strategy: StrategyType;
+  direction: Direction;
+  contractSize: number;
+  quantity: number;
+  leverage: number;
+  entryPrice: number;
+  exitPrice: number;
+  grossPnl: number;
+  totalCommission: number;
+  netPnl: number;
+  rMultiple: number;
+  exitReason: string;
+  outcome: 'WIN' | 'LOSS' | 'BREAKEVEN';
+  marketRegime?: MarketRegime;
+  mlPredictedProb?: number | null;
+  modelVersion?: string;
+  openedAt: string;
+  closedAt: string;
+}
 
 export interface ReadinessChecks {
   binanceRestReady: boolean;
@@ -47,11 +143,13 @@ export interface Candle {
 }
 
 export interface ContractSpec {
+  exchangeId?: ExchangeId;
   symbol: string;
   baseAsset: string;
   quoteAsset: string;
   contractType: string;
   status: string;
+  contractSize?: number; // 1 for Binance USD-M coin-qty contracts; MEXC uses contractSize (e.g. 0.0001 BTC/contract)
   pricePrecision: number;
   quantityPrecision: number;
   tickSize: number;
@@ -280,6 +378,7 @@ export interface EngineSettings {
 }
 
 export interface AccountSnapshot {
+  exchangeId?: ExchangeId;
   connected: boolean;
   canTrade: boolean;
   canWithdraw: boolean;
@@ -336,9 +435,11 @@ export interface PositionIntelligenceEvaluation {
 }
 
 export interface OpenPositionState {
+  exchangeId?: ExchangeId;
   symbol: string;
   direction: Direction;
   positionSide: 'LONG' | 'SHORT' | 'BOTH';
+  contractSize?: number;
   quantity: number;
   entryPrice: number;
   markPrice: number;

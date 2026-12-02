@@ -1,5 +1,11 @@
 import type { ContractSpec, LeverageBracket } from '../types';
 
+export function getContractMultiplier(spec?: Pick<ContractSpec, 'contractSize'>): number {
+  return spec?.contractSize && Number.isFinite(spec.contractSize) && spec.contractSize > 0
+    ? spec.contractSize
+    : 1;
+}
+
 function decimalPlaces(stepStr: string): number {
   const normalized = stepStr.trim();
   const dot = normalized.indexOf('.');
@@ -108,7 +114,7 @@ export function validateOrderFilters(
     };
   }
 
-  const notional = adjustedQty * adjustedPrice;
+  const notional = adjustedQty * getContractMultiplier(spec) * adjustedPrice;
   if (notional < spec.minNotional) {
     return {
       valid: false,

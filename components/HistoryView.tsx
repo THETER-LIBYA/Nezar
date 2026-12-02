@@ -1,17 +1,22 @@
 'use client';
 
 import React, { useState } from 'react';
-import { AlertTriangle, CheckCircle2, Clock, FileText, Layers, XCircle } from 'lucide-react';
-import type { DashboardData } from './types';
+import { AlertTriangle, Bot, CheckCircle2, Clock, FileText, Layers, XCircle } from 'lucide-react';
+import type { DashboardData, ExchangeId } from './types';
 
 interface HistoryViewProps {
+  exchangeId: ExchangeId;
   data: DashboardData;
   onClosePosition: (symbol: string) => Promise<void>;
 }
 
-export function HistoryView({ data, onClosePosition }: HistoryViewProps) {
-  const [subTab, setSubTab] = useState<'trades' | 'positions' | 'signals' | 'risk'>('trades');
+export function HistoryView({ exchangeId, data, onClosePosition }: HistoryViewProps) {
+  const [subTab, setSubTab] = useState<'paper' | 'trades' | 'positions' | 'signals' | 'risk'>('paper');
   const [closingSymbol, setClosingSymbol] = useState<string | null>(null);
+  const exchangeLabel = exchangeId === 'mexc' ? 'MEXC' : 'Binance';
+
+  const paperPositions = data.paperTrading?.openPositions ?? [];
+  const paperTrades = data.paperTrading?.recentTrades ?? [];
 
   const handleClose = async (symbol: string) => {
     setClosingSymbol(symbol);
@@ -25,21 +30,36 @@ export function HistoryView({ data, onClosePosition }: HistoryViewProps) {
   return (
     <div className="space-y-4 pb-6">
       {/* Sub-filter Segmented Tabs */}
-      <div className="grid grid-cols-4 gap-1.5 p-1 rounded-2xl bg-slate-900/80 border border-slate-800 text-xs">
+      <div className="grid grid-cols-5 gap-1 p-1 rounded-2xl bg-slate-900/80 border border-slate-800 text-[11px]">
+        <button
+          type="button"
+          onClick={() => setSubTab('paper')}
+          className={`py-2 px-1 rounded-xl font-semibold transition-colors min-h-[40px] whitespace-nowrap truncate ${
+            subTab === 'paper'
+              ? 'bg-sky-500/20 text-sky-300 border border-sky-400/35'
+              : 'text-slate-400 hover:text-white'
+          }`}
+        >
+          الورقي ({paperTrades.length})
+        </button>
         <button
           type="button"
           onClick={() => setSubTab('trades')}
-          className={`py-2 rounded-xl font-semibold transition-colors min-h-[40px] ${
-            subTab === 'trades' ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30' : 'text-slate-400 hover:text-white'
+          className={`py-2 px-1 rounded-xl font-semibold transition-colors min-h-[40px] whitespace-nowrap truncate ${
+            subTab === 'trades'
+              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+              : 'text-slate-400 hover:text-white'
           }`}
         >
-          الصفقات ({data.tradeHistory.length})
+          الحية ({data.tradeHistory.length})
         </button>
         <button
           type="button"
           onClick={() => setSubTab('positions')}
-          className={`py-2 rounded-xl font-semibold transition-colors min-h-[40px] ${
-            subTab === 'positions' ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-400/30' : 'text-slate-400 hover:text-white'
+          className={`py-2 px-1 rounded-xl font-semibold transition-colors min-h-[40px] whitespace-nowrap truncate ${
+            subTab === 'positions'
+              ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-400/30'
+              : 'text-slate-400 hover:text-white'
           }`}
         >
           المفتوحة ({data.openPositions.length})
@@ -47,8 +67,10 @@ export function HistoryView({ data, onClosePosition }: HistoryViewProps) {
         <button
           type="button"
           onClick={() => setSubTab('signals')}
-          className={`py-2 rounded-xl font-semibold transition-colors min-h-[40px] ${
-            subTab === 'signals' ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30' : 'text-slate-400 hover:text-white'
+          className={`py-2 px-1 rounded-xl font-semibold transition-colors min-h-[40px] whitespace-nowrap truncate ${
+            subTab === 'signals'
+              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+              : 'text-slate-400 hover:text-white'
           }`}
         >
           الإشارات
@@ -56,24 +78,140 @@ export function HistoryView({ data, onClosePosition }: HistoryViewProps) {
         <button
           type="button"
           onClick={() => setSubTab('risk')}
-          className={`py-2 rounded-xl font-semibold transition-colors min-h-[40px] ${
-            subTab === 'risk' ? 'bg-amber-500/20 text-amber-300 border border-amber-400/30' : 'text-slate-400 hover:text-white'
+          className={`py-2 px-1 rounded-xl font-semibold transition-colors min-h-[40px] whitespace-nowrap truncate ${
+            subTab === 'risk'
+              ? 'bg-amber-500/20 text-amber-300 border border-amber-400/30'
+              : 'text-slate-400 hover:text-white'
           }`}
         >
           المخاطر
         </button>
       </div>
 
+      {subTab === 'paper' && (
+        <div className="space-y-3">
+          <div className="glass-card rounded-2xl p-4 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Bot className="w-4 h-4 text-sky-400" />
+                <h2 className="text-sm font-bold text-white">
+                  مراكز التداول الورقي المفتوحة ({exchangeLabel})
+                </h2>
+              </div>
+              <span className="text-xs text-slate-400 tabular-nums">{paperPositions.length} مفتوحة</span>
+            </div>
+
+            {paperPositions.length === 0 ? (
+              <p className="text-xs text-slate-400 py-3 text-center">
+                لا توجد مراكز ورقية مفتوحة لحظياً — يفتح المحرك الصفقات تلقائياً عند ظهور إشارات {exchangeLabel}.
+              </p>
+            ) : (
+              paperPositions.map((p) => {
+                const entry = p.entryPrice ?? p.entry_price ?? 0;
+                const mark = p.markPrice ?? p.mark_price ?? entry;
+                const unreal = p.unrealizedPnl ?? p.unrealized_pnl ?? 0;
+                const contractSz = p.contractSize ?? p.contract_size ?? 1;
+                return (
+                  <div
+                    key={p.id}
+                    className="rounded-xl bg-slate-900/70 border border-slate-800 p-3 text-xs space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span dir="ltr" className="font-bold text-white font-[family-name:var(--font-jakarta)]">
+                        {p.symbol} · {p.direction} · {p.leverage}x
+                      </span>
+                      <span
+                        dir="ltr"
+                        className={`font-bold tabular-nums font-[family-name:var(--font-mono)] ${
+                          unreal >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
+                      >
+                        {unreal >= 0 ? '+' : ''}
+                        {Number(unreal).toFixed(4)} USDT
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-400 tabular-nums">
+                      دخول {Number(entry).toFixed(5)} · حالي {Number(mark).toFixed(5)} · الكمية {p.quantity} (حجم العقد {contractSz})
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          <div className="glass-card-cyan rounded-2xl p-4 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <FileText className="w-4 h-4 text-emerald-400" />
+                <h2 className="text-sm font-bold text-white">سجل الصفقات الورقية المغلقة ({exchangeLabel})</h2>
+              </div>
+              <span className="text-xs text-slate-400 tabular-nums">{paperTrades.length} صفقة</span>
+            </div>
+
+            {paperTrades.length === 0 ? (
+              <p className="text-xs text-slate-400 py-3 text-center">
+                لم تغلق أي صفقة ورقية على {exchangeLabel} بعد.
+              </p>
+            ) : (
+              paperTrades.map((t) => {
+                const entry = t.entryPrice ?? t.entry_price ?? 0;
+                const exit = t.exitPrice ?? t.exit_price ?? 0;
+                const netPnl = t.netPnl ?? t.net_pnl ?? 0;
+                const rMult = t.rMultiple ?? t.r_multiple ?? 0;
+                const reason = t.exitReason ?? t.exit_reason ?? '';
+                return (
+                  <div
+                    key={t.id}
+                    className="rounded-xl bg-slate-900/65 border border-slate-800/80 p-3 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="flex items-center gap-2">
+                      {t.outcome === 'WIN' ? (
+                        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                      ) : (
+                        <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                      )}
+                      <div>
+                        <div dir="ltr" className="font-bold text-white font-[family-name:var(--font-jakarta)]">
+                          {t.symbol} · {t.direction} · {t.leverage}x
+                        </div>
+                        <div className="text-[11px] text-slate-400 tabular-nums">
+                          {Number(entry).toFixed(5)} → {Number(exit).toFixed(5)} · {reason}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="text-left tabular-nums">
+                      <div
+                        dir="ltr"
+                        className={`font-bold font-[family-name:var(--font-mono)] ${
+                          Number(netPnl) >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
+                      >
+                        {Number(netPnl) >= 0 ? '+' : ''}
+                        {Number(netPnl).toFixed(4)} USDT
+                      </div>
+                      <div dir="ltr" className="text-[10px] text-cyan-300 font-mono">
+                        {Number(rMult).toFixed(2)} R
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+
       {subTab === 'trades' && (
         <div className="glass-card rounded-2xl p-4 space-y-2.5">
           <div className="flex items-center gap-2 mb-1">
             <FileText className="w-4 h-4 text-emerald-400" />
-            <h2 className="text-sm font-bold text-white">سجل الصفقات المنفذة (Binance)</h2>
+            <h2 className="text-sm font-bold text-white">سجل الصفقات الحية المنفذة ({exchangeLabel})</h2>
           </div>
 
           {data.tradeHistory.length === 0 ? (
             <p className="text-xs text-slate-400 py-4 text-center">
-              لا توجد صفقات مغلقة حتى الآن.
+              لا توجد صفقات حية مغلقة حتى الآن على {exchangeLabel}.
             </p>
           ) : (
             data.tradeHistory.map((t) => (
@@ -121,12 +259,12 @@ export function HistoryView({ data, onClosePosition }: HistoryViewProps) {
         <div className="glass-card-cyan rounded-2xl p-4 space-y-3">
           <div className="flex items-center gap-2">
             <Layers className="w-4 h-4 text-cyan-400" />
-            <h2 className="text-sm font-bold text-white">المراكز المفتوحة والأوامر الحية</h2>
+            <h2 className="text-sm font-bold text-white">المراكز الحية المفتوحة والأوامر ({exchangeLabel})</h2>
           </div>
 
           {data.openPositions.length === 0 ? (
             <p className="text-xs text-slate-400 py-4 text-center">
-              لا توجد مراكز مفتوحة حالياً على حساب Binance Futures.
+              لا توجد مراكز حية مفتوحة حالياً على حساب {exchangeLabel} Futures.
             </p>
           ) : (
             data.openPositions.map((p) => (
@@ -140,10 +278,8 @@ export function HistoryView({ data, onClosePosition }: HistoryViewProps) {
                       {p.symbol}
                     </span>
                     <span
-                      className={`px-2 py-0.5 rounded font-bold ${
-                        p.direction === 'LONG'
-                          ? 'bg-emerald-500/20 text-emerald-300'
-                          : 'bg-rose-500/20 text-rose-300'
+                      className={`font-bold ${
+                        p.direction === 'LONG' ? 'text-emerald-300' : 'text-rose-300'
                       }`}
                     >
                       {p.direction} {p.leverage}x
@@ -208,7 +344,7 @@ export function HistoryView({ data, onClosePosition }: HistoryViewProps) {
         <div className="glass-card rounded-2xl p-4 space-y-2">
           <div className="flex items-center gap-2 mb-1">
             <Clock className="w-4 h-4 text-emerald-400" />
-            <h2 className="text-sm font-bold text-white">سجل قرارات الإشارات (ML + Risk Gate)</h2>
+            <h2 className="text-sm font-bold text-white">سجل قرارات الإشارات ({exchangeLabel})</h2>
           </div>
           {!data.recentSignals || data.recentSignals.length === 0 ? (
             <p className="text-xs text-slate-400 py-4 text-center">لا توجد إشارات مسجلة بعد.</p>
@@ -239,7 +375,7 @@ export function HistoryView({ data, onClosePosition }: HistoryViewProps) {
         <div className="glass-card rounded-2xl p-4 space-y-2">
           <div className="flex items-center gap-2 mb-1">
             <AlertTriangle className="w-4 h-4 text-amber-400" />
-            <h2 className="text-sm font-bold text-white">أحداث إدارة المخاطر والحماية</h2>
+            <h2 className="text-sm font-bold text-white">أحداث إدارة المخاطر والحماية ({exchangeLabel})</h2>
           </div>
           {!data.riskEvents || data.riskEvents.length === 0 ? (
             <p className="text-xs text-slate-400 py-4 text-center">لا توجد تنبيهات مخاطر مسجلة.</p>

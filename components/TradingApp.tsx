@@ -23,39 +23,79 @@ import { HistoryView } from './HistoryView';
 import { SettingsView } from './SettingsView';
 import { StatsMlView } from './StatsMlView';
 import { resolveCanonicalSettings } from '@/engine/config/defaults';
-import type { DashboardData } from './types';
+import type { DashboardData, ExchangeId } from './types';
 
 type ActiveTab = 'home' | 'stats' | 'history' | 'settings';
 
-const INITIAL_DASHBOARD: DashboardData = {
-  source: 'init',
-  engineOnline: false,
-  engineState: 'STOPPED',
-  binancePublicConnected: false,
-  account: {
-    connected: false,
-    canTrade: false,
-    canWithdraw: false,
-    feeTier: 0,
-    totalWalletBalance: 0,
-    availableBalance: 0,
-    totalUnrealizedProfit: 0,
-    totalMarginBalance: 0,
-    totalMaintMargin: 0,
-    totalInitialMargin: 0,
-    sessionRealizedPnl: 0,
-    cumulativeRealizedPnl: 0,
-    lastSyncedAt: 0,
-  },
-  settings: resolveCanonicalSettings(),
-  openPositions: [],
-  bestOpportunity: null,
-  tradeHistory: [],
-  mlModels: [],
-};
+function createInitialDashboard(exchangeId: ExchangeId): DashboardData {
+  return {
+    source: 'init',
+    exchangeId,
+    engineOnline: false,
+    engineState: 'STOPPED',
+    binancePublicConnected: false,
+    exchangePublicConnected: false,
+    account: {
+      exchangeId,
+      connected: false,
+      canTrade: false,
+      canWithdraw: false,
+      feeTier: 0,
+      totalWalletBalance: 0,
+      availableBalance: 0,
+      totalUnrealizedProfit: 0,
+      totalMarginBalance: 0,
+      totalMaintMargin: 0,
+      totalInitialMargin: 0,
+      sessionRealizedPnl: 0,
+      cumulativeRealizedPnl: 0,
+      lastSyncedAt: 0,
+    },
+    settings: resolveCanonicalSettings(),
+    openPositions: [],
+    bestOpportunity: null,
+    tradeHistory: [],
+    mlModels: [],
+  };
+}
+
+function ExchangeMark({ exchangeId }: { exchangeId: ExchangeId }) {
+  if (exchangeId === 'mexc') {
+    return (
+      <div className="flex flex-col items-center justify-center shrink-0">
+        <svg viewBox="0 0 32 32" className="w-6 h-6 sm:w-7 sm:h-7" aria-hidden="true">
+          <path
+            d="M4 23 L11.5 9 L16 17.5 L20.5 9 L28 23 L23 23 L20.5 18 L16 25 L11.5 18 L9 23 Z"
+            fill="#1972FF"
+          />
+        </svg>
+        <span className="text-[9px] font-bold tracking-wider text-sky-400 font-[family-name:var(--font-jakarta)] whitespace-nowrap">
+          MEXC
+        </span>
+      </div>
+    );
+  }
+  return (
+    <div className="flex flex-col items-center justify-center shrink-0">
+      <svg viewBox="0 0 32 32" className="w-6 h-6 sm:w-7 sm:h-7" aria-hidden="true">
+        <path
+          d="M16 3 L21.5 8.5 L18.7 11.3 L16 8.6 L13.3 11.3 L10.5 8.5 Z M7.5 11.5 L10.3 14.3 L7.5 17.1 L4.7 14.3 Z M24.5 11.5 L27.3 14.3 L24.5 17.1 L21.7 14.3 Z M16 11.8 L20.2 16 L16 20.2 L11.8 16 Z M16 23.4 L18.7 20.7 L21.5 23.5 L16 29 L10.5 23.5 L13.3 20.7 Z"
+          fill="#F3BA2F"
+        />
+      </svg>
+      <span className="text-[9px] font-bold tracking-wider text-[#F3BA2F] font-[family-name:var(--font-jakarta)] whitespace-nowrap">
+        BINANCE
+      </span>
+    </div>
+  );
+}
 
 export function TradingApp() {
-  const [data, setData] = useState<DashboardData>(INITIAL_DASHBOARD);
+  const [selectedExchange, setSelectedExchange] = useState<ExchangeId>('binance');
+  const [dataByExchange, setDataByExchange] = useState<Record<ExchangeId, DashboardData>>({
+    binance: createInitialDashboard('binance'),
+    mexc: createInitialDashboard('mexc'),
+  });
   const [loading, setLoading] = useState(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>('home');
@@ -69,41 +109,57 @@ export function TradingApp() {
   const isOnline = useOnlineStatus();
   const { isInstallable, isInstalled, install } = usePWAInstall();
 
-  const fetchDashboard = useCallback(async () => {
+  const data = dataByExchange[selectedExchange];
+  const isMexc = selectedExchange === 'mexc';
+  const exchangeLabel = isMexc ? 'MEXC' : 'Binance';
+
+  const fetchDashboard = useCallback(async (targetExchange: ExchangeId = selectedExchange) => {
     try {
-      const resp = await fetch('/api/dashboard', { cache: 'no-store' });
+      const resp = await fetch(`/api/dashboard?exchange=${targetExchange}`, { cache: 'no-store' });
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
       const json = (await resp.json()) as DashboardData;
-      setData(json);
+      setDataByExchange((prev) => ({
+        ...prev,
+        [targetExchange]: json,
+      }));
       setFetchError(null);
     } catch (err) {
       setFetchError(err instanceof Error ? err.message : 'تعذر تحديث بيانات المحرك');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [selectedExchange]);
 
   useEffect(() => {
     const initial = setTimeout(() => {
-      void fetchDashboard();
+      void fetchDashboard(selectedExchange);
     }, 0);
     const timer = setInterval(() => {
-      void fetchDashboard();
+      void fetchDashboard(selectedExchange);
     }, 8000);
     return () => {
       clearTimeout(initial);
       clearInterval(timer);
     };
-  }, [fetchDashboard]);
+  }, [fetchDashboard, selectedExchange]);
 
-  // Register Service Worker for PWA & VAPID Push
   useEffect(() => {
     if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
       navigator.serviceWorker.register('/sw.js').catch(() => undefined);
     }
   }, []);
+
+  const handleSwitchExchange = (next: ExchangeId) => {
+    if (next === selectedExchange) return;
+    if ((dataByExchange[next].topCandidates?.length ?? 0) === 0) {
+      setLoading(true);
+    }
+    setActionFeedback(null);
+    setFetchError(null);
+    setSelectedExchange(next);
+  };
 
   const isTradingActive =
     data.settings.tradingEnabled && !data.settings.emergencyStop && data.engineState === 'TRADING';
@@ -117,23 +173,23 @@ export function TradingApp() {
       const resp = await fetch('/api/engine/control', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({ exchange: selectedExchange, action }),
       });
       const json = (await resp.json()) as { ok: boolean; error?: string; warning?: string };
       if (!json.ok) {
-        setActionFeedback(json.error ?? 'تعذر تغيير حالة المحرك');
+        setActionFeedback(json.error ?? `تعذر تغيير حالة محرك ${exchangeLabel}`);
       } else if (json.warning) {
         setActionFeedback(json.warning);
       } else {
         setActionFeedback(
           action === 'START_TRADING'
-            ? 'تم تفعيل المحرك للتداول الحقيقي.'
+            ? `تم تفعيل التداول الحقيقي على ${exchangeLabel}.`
             : action === 'STOP_TRADING'
-              ? 'تم إيقاف فتح الصفقات الجديدة.'
-              : 'تم تفعيل الإيقاف الطارئ.'
+              ? `تم إيقاف فتح الصفقات الجديدة على ${exchangeLabel}.`
+              : `تم تفعيل الإيقاف الطارئ على ${exchangeLabel}.`
         );
       }
-      await fetchDashboard();
+      await fetchDashboard(selectedExchange);
     } catch (err) {
       setActionFeedback(err instanceof Error ? err.message : 'خطأ في الاتصال');
     } finally {
@@ -146,13 +202,13 @@ export function TradingApp() {
     const resp = await fetch('/api/engine/control', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'CLOSE_POSITION', symbol }),
+      body: JSON.stringify({ exchange: selectedExchange, action: 'CLOSE_POSITION', symbol }),
     });
     const json = (await resp.json()) as { ok: boolean; error?: string };
     if (!json.ok) {
       setActionFeedback(json.error ?? 'فشل إغلاق الصفقة');
     }
-    await fetchDashboard();
+    await fetchDashboard(selectedExchange);
   };
 
   const isReadyToTrade = data.engineState === 'READY' || Boolean(data.readiness?.isReadyToTrade);
@@ -163,31 +219,37 @@ export function TradingApp() {
       ? 'جاهز للتداول'
       : data.account.connected
         ? 'متصل (فحص)'
-        : data.binancePublicConnected
+        : data.binancePublicConnected || data.exchangePublicConnected
           ? 'فحص عام'
           : 'غير متصل';
 
-  const connectionTone =
+  const connectionTextTone =
     isTradingActive || isReadyToTrade
-      ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
-      : data.account.connected || data.binancePublicConnected
-        ? 'bg-cyan-500/15 border-cyan-400/40 text-cyan-200'
-        : 'bg-rose-500/15 border-rose-400/40 text-rose-300';
+      ? isMexc
+        ? 'text-sky-300'
+        : 'text-emerald-300'
+      : data.account.connected || data.binancePublicConnected || data.exchangePublicConnected
+        ? 'text-cyan-200'
+        : 'text-rose-300';
 
-  const connectionDot =
-    isTradingActive || isReadyToTrade
-      ? 'bg-emerald-400'
-      : data.account.connected || data.binancePublicConnected
-        ? 'bg-cyan-400'
-        : 'bg-rose-400';
+  const otherExchange: ExchangeId = isMexc ? 'binance' : 'mexc';
+  const otherSummary = data.exchangesSummary?.[otherExchange];
+
+  const activeNavColor = isMexc ? 'text-sky-400' : 'text-emerald-400';
+  const activeNavBarColor = isMexc ? 'bg-sky-400' : 'bg-emerald-400';
 
   return (
-    <div className="relative min-h-screen bg-[#03080b] text-slate-50 flex flex-col">
-      <BullBackdropSvg />
+    <div
+      data-exchange={selectedExchange}
+      className={`relative min-h-screen text-slate-50 flex flex-col transition-colors duration-300 ${
+        isMexc ? 'bg-[#030712]' : 'bg-[#03080b]'
+      }`}
+    >
+      <BullBackdropSvg exchangeId={selectedExchange} />
 
       {/* Offline Banner */}
       {!isOnline && (
-        <div className="fixed top-2 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 rounded-full bg-amber-600/95 px-3 py-1 text-xs font-semibold text-white shadow-lg">
+        <div className="fixed top-2 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 rounded-lg bg-amber-600/95 px-3 py-1 text-xs font-semibold text-white shadow-lg">
           <WifiOff className="w-3.5 h-3.5" />
           <span>لا يوجد اتصال بالإنترنت</span>
         </div>
@@ -196,66 +258,100 @@ export function TradingApp() {
       {/* Main Responsive Shell Container */}
       <div className="relative z-10 w-full max-w-lg lg:max-w-5xl mx-auto px-3.5 sm:px-6 pt-3 pb-28 flex-1">
         {/* =================================================================
-            TOP HEADER (Faithful to Reference Screenshot)
+            TOP BAR: Menu + Status | Brand Wordmark | Exchange Switch & Crest
            ================================================================= */}
-        <header className="flex items-center justify-between gap-2 pb-3">
-          {/* Menu Trigger + Real Connection Status Pill */}
-          <div className="flex items-center gap-2">
+        <header className="flex items-center justify-between gap-2 pb-2.5">
+          <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
               aria-label="القائمة الجانبية"
               onClick={() => setDrawerOpen(true)}
-              className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-200 hover:bg-slate-800/60"
+              className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-200 hover:bg-slate-800/60 shrink-0"
             >
               <Menu className="w-6 h-6" />
             </button>
 
-            <div
-              className={`flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold whitespace-nowrap ${connectionTone}`}
-            >
-              <span className={`w-2 h-2 rounded-full ${connectionDot}`} />
-              <span>{connectionLabel}</span>
-            </div>
+            <span className={`text-xs font-semibold whitespace-nowrap shrink-0 ${connectionTextTone}`}>
+              {connectionLabel}
+            </span>
           </div>
 
-          {/* Center Brand Title: NIZAR QUANT SCALPER */}
           <div className="flex items-center gap-2 min-w-0">
             <div className="text-left leading-none" dir="ltr">
-              <div className="flex items-center gap-1.5">
-                <span className="text-sm sm:text-lg font-extrabold tracking-tight text-white font-[family-name:var(--font-jakarta)] whitespace-nowrap">
-                  NIZAR QUANT
-                </span>
+              <div className="text-sm sm:text-lg font-extrabold tracking-tight text-white font-[family-name:var(--font-jakarta)] whitespace-nowrap">
+                NIZAR QUANT
               </div>
-              <div className="text-sm sm:text-lg font-extrabold tracking-wide text-emerald-400 font-[family-name:var(--font-jakarta)] leading-none">
+              <div
+                className={`text-sm sm:text-lg font-extrabold tracking-wide font-[family-name:var(--font-jakarta)] leading-none ${
+                  isMexc ? 'text-sky-400' : 'text-emerald-400'
+                }`}
+              >
                 SCALPER
               </div>
               <div className="hidden sm:block text-[9px] text-slate-300/80 tracking-wide mt-0.5">
-                Adaptive Mathematical Futures Engine
+                Multi-Exchange Adaptive Futures Engine
               </div>
             </div>
-            <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-400/30 flex items-center justify-center text-emerald-400 shrink-0">
+            <div
+              className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 ${
+                isMexc
+                  ? 'bg-[#1972ff]/20 border-sky-400/35 text-sky-400'
+                  : 'bg-emerald-500/15 border-emerald-400/30 text-emerald-400'
+              }`}
+            >
               <TrendingUp className="w-5 h-5" />
             </div>
           </div>
 
-          {/* Binance Diamond Mark */}
-          <div className="flex flex-col items-center justify-center shrink-0">
-            <svg viewBox="0 0 32 32" className="w-6 h-6 sm:w-7 sm:h-7" aria-hidden="true">
-              <path
-                d="M16 3 L21.5 8.5 L18.7 11.3 L16 8.6 L13.3 11.3 L10.5 8.5 Z M7.5 11.5 L10.3 14.3 L7.5 17.1 L4.7 14.3 Z M24.5 11.5 L27.3 14.3 L24.5 17.1 L21.7 14.3 Z M16 11.8 L20.2 16 L16 20.2 L11.8 16 Z M16 23.4 L18.7 20.7 L21.5 23.5 L16 29 L10.5 23.5 L13.3 20.7 Z"
-                fill="#F3BA2F"
-              />
-            </svg>
-            <span className="text-[9px] font-bold tracking-wider text-[#F3BA2F] font-[family-name:var(--font-jakarta)]">
-              BINANCE
-            </span>
-          </div>
+          <ExchangeMark exchangeId={selectedExchange} />
         </header>
 
-        {/* Mobile-only compact engine subtitle */}
-        <p className="sm:hidden text-center text-[10px] text-slate-300/80 -mt-2 mb-2 tracking-wide">
-          Adaptive Mathematical Futures Engine
-        </p>
+        {/* Seamless Exchange Switcher Toolbar + Background Engine Status */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 mb-1 border-b border-slate-800/70">
+          <div
+            role="tablist"
+            aria-label="تبديل منصة التداول"
+            className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-900/85 border border-slate-800"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={selectedExchange === 'binance'}
+              onClick={() => handleSwitchExchange('binance')}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-colors whitespace-nowrap shrink-0 min-h-[36px] ${
+                selectedExchange === 'binance'
+                  ? 'bg-[#F3BA2F]/20 text-[#F3BA2F] border border-[#F3BA2F]/45'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              Binance USD-M
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={selectedExchange === 'mexc'}
+              onClick={() => handleSwitchExchange('mexc')}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-colors whitespace-nowrap shrink-0 min-h-[36px] ${
+                selectedExchange === 'mexc'
+                  ? 'bg-[#1972ff]/25 text-sky-300 border border-sky-400/45'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              MEXC Futures
+            </button>
+          </div>
+
+          <div className="text-[11px] text-slate-400 flex items-center gap-1.5 tabular-nums">
+            <span>{otherExchange === 'mexc' ? 'MEXC' : 'Binance'} بالخلفية:</span>
+            <span className="text-slate-200 font-semibold">
+              {otherSummary?.state ?? 'SCANNING'}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="text-cyan-300">
+              ورقي {otherSummary ? otherSummary.paperWalletBalance.toFixed(0) : '1000'} USDT
+            </span>
+          </div>
+        </div>
 
         {/* Action Feedback / Real Error Banner */}
         {(actionFeedback || fetchError || data.account.error || data.engineAuthMessage) && (
@@ -277,25 +373,38 @@ export function TradingApp() {
         {/* Active View Content */}
         {activeTab === 'home' && (
           <DashboardHome
+            exchangeId={selectedExchange}
             data={data}
             loading={loading}
             onOpenPositions={() => setShowPositionsModal(true)}
             onOpenStats={() => setActiveTab('stats')}
             onInspectOpportunity={() => setShowOpportunityModal(true)}
             onOpenSettings={() => setActiveTab('settings')}
+            onOpenHistory={() => setActiveTab('history')}
           />
         )}
 
-        {activeTab === 'stats' && <StatsMlView data={data} onRefresh={fetchDashboard} />}
+        {activeTab === 'stats' && (
+          <StatsMlView
+            exchangeId={selectedExchange}
+            data={data}
+            onRefresh={() => fetchDashboard(selectedExchange)}
+          />
+        )}
 
         {activeTab === 'history' && (
-          <HistoryView data={data} onClosePosition={handleClosePosition} />
+          <HistoryView
+            exchangeId={selectedExchange}
+            data={data}
+            onClosePosition={handleClosePosition}
+          />
         )}
 
         {activeTab === 'settings' && (
           <SettingsView
+            exchangeId={selectedExchange}
             data={data}
-            onRefresh={fetchDashboard}
+            onRefresh={() => fetchDashboard(selectedExchange)}
             onEmergencyStop={() => handleEngineControl('EMERGENCY_STOP')}
           />
         )}
@@ -303,38 +412,39 @@ export function TradingApp() {
 
       {/* =================================================================
           FIXED BOTTOM NAVIGATION BAR + CENTER PLAY/STOP CIRCLE
-          (Exact match to reference screenshot; <= 15% mobile height)
          ================================================================= */}
       <nav
         aria-label="التنقل الرئيسي"
-        className="fixed bottom-0 left-0 right-0 z-40 bg-[#051015]/95 backdrop-blur-xl border-t border-emerald-400/20 shadow-[0_-10px_35px_rgba(0,0,0,0.75)]"
+        className={`fixed bottom-0 left-0 right-0 z-40 backdrop-blur-xl border-t shadow-[0_-10px_35px_rgba(0,0,0,0.75)] ${
+          isMexc ? 'bg-[#040a18]/95 border-[#1972ff]/30' : 'bg-[#051015]/95 border-emerald-400/20'
+        }`}
       >
         <div className="max-w-lg lg:max-w-5xl mx-auto grid grid-cols-5 items-center h-[70px] px-1">
           <button
             type="button"
             onClick={() => setActiveTab('home')}
-            className={`relative flex flex-col items-center justify-center min-h-[48px] text-[11px] font-semibold transition-colors ${
-              activeTab === 'home' ? 'text-emerald-400' : 'text-slate-400 hover:text-slate-200'
+            className={`relative flex flex-col items-center justify-center min-h-[48px] text-[11px] font-semibold transition-colors whitespace-nowrap ${
+              activeTab === 'home' ? activeNavColor : 'text-slate-400 hover:text-slate-200'
             }`}
           >
             <Home className="w-5 h-5 mb-0.5" />
             <span>الرئيسية</span>
             {activeTab === 'home' && (
-              <span className="absolute bottom-0.5 w-8 h-0.5 rounded-full bg-emerald-400" />
+              <span className={`absolute bottom-0.5 w-8 h-0.5 rounded-full ${activeNavBarColor}`} />
             )}
           </button>
 
           <button
             type="button"
             onClick={() => setActiveTab('stats')}
-            className={`relative flex flex-col items-center justify-center min-h-[48px] text-[11px] font-semibold transition-colors ${
-              activeTab === 'stats' ? 'text-emerald-400' : 'text-slate-400 hover:text-slate-200'
+            className={`relative flex flex-col items-center justify-center min-h-[48px] text-[11px] font-semibold transition-colors whitespace-nowrap ${
+              activeTab === 'stats' ? activeNavColor : 'text-slate-400 hover:text-slate-200'
             }`}
           >
             <BarChart3 className="w-5 h-5 mb-0.5" />
             <span>الاحصائيات</span>
             {activeTab === 'stats' && (
-              <span className="absolute bottom-0.5 w-8 h-0.5 rounded-full bg-emerald-400" />
+              <span className={`absolute bottom-0.5 w-8 h-0.5 rounded-full ${activeNavBarColor}`} />
             )}
           </button>
 
@@ -353,8 +463,10 @@ export function TradingApp() {
               aria-label={isTradingActive ? 'إيقاف التداول' : 'بدء التداول'}
               className={`w-14 h-14 rounded-full flex items-center justify-center border-2 transition-transform active:scale-95 ${
                 isTradingActive
-                  ? 'bg-gradient-to-br from-rose-500 to-amber-500 border-rose-300 shadow-[0_0_24px_rgba(244,63,94,0.55)] text-white'
-                  : 'bg-gradient-to-br from-emerald-400 to-cyan-500 border-emerald-200 shadow-[0_0_24px_rgba(16,185,129,0.6)] text-slate-950'
+                  ? 'bg-gradient-to-br from-rose-500 to-amber-500 border-rose-300 text-white'
+                  : isMexc
+                    ? 'bg-gradient-to-br from-[#1972ff] to-sky-400 border-sky-200 text-white'
+                    : 'bg-gradient-to-br from-emerald-400 to-cyan-500 border-emerald-200 text-slate-950'
               }`}
             >
               {isTradingActive ? (
@@ -364,35 +476,35 @@ export function TradingApp() {
               )}
             </button>
             <span className="text-[10px] font-bold text-slate-200 mt-1 whitespace-nowrap">
-              {isTradingActive ? 'إيقاف التداول' : 'بدء التداول'}
+              {isTradingActive ? `إيقاف ${exchangeLabel}` : `تشغيل ${exchangeLabel}`}
             </span>
           </div>
 
           <button
             type="button"
             onClick={() => setActiveTab('history')}
-            className={`relative flex flex-col items-center justify-center min-h-[48px] text-[11px] font-semibold transition-colors ${
-              activeTab === 'history' ? 'text-emerald-400' : 'text-slate-400 hover:text-slate-200'
+            className={`relative flex flex-col items-center justify-center min-h-[48px] text-[11px] font-semibold transition-colors whitespace-nowrap ${
+              activeTab === 'history' ? activeNavColor : 'text-slate-400 hover:text-slate-200'
             }`}
           >
             <FileText className="w-5 h-5 mb-0.5" />
             <span>السجل</span>
             {activeTab === 'history' && (
-              <span className="absolute bottom-0.5 w-8 h-0.5 rounded-full bg-emerald-400" />
+              <span className={`absolute bottom-0.5 w-8 h-0.5 rounded-full ${activeNavBarColor}`} />
             )}
           </button>
 
           <button
             type="button"
             onClick={() => setActiveTab('settings')}
-            className={`relative flex flex-col items-center justify-center min-h-[48px] text-[11px] font-semibold transition-colors ${
-              activeTab === 'settings' ? 'text-emerald-400' : 'text-slate-400 hover:text-slate-200'
+            className={`relative flex flex-col items-center justify-center min-h-[48px] text-[11px] font-semibold transition-colors whitespace-nowrap ${
+              activeTab === 'settings' ? activeNavColor : 'text-slate-400 hover:text-slate-200'
             }`}
           >
             <Settings className="w-5 h-5 mb-0.5" />
             <span>الاعدادات</span>
             {activeTab === 'settings' && (
-              <span className="absolute bottom-0.5 w-8 h-0.5 rounded-full bg-emerald-400" />
+              <span className={`absolute bottom-0.5 w-8 h-0.5 rounded-full ${activeNavBarColor}`} />
             )}
           </button>
         </div>
@@ -403,10 +515,10 @@ export function TradingApp() {
          ================================================================= */}
       {drawerOpen && (
         <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex">
-          <div className="w-80 max-w-[85vw] bg-[#061218] border-l border-emerald-500/25 h-full p-5 flex flex-col justify-between">
+          <div className="w-80 max-w-[85vw] bg-[#061218] border-l border-emerald-500/25 h-full p-5 flex flex-col justify-between overflow-y-auto">
             <div className="space-y-4">
               <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-                <span className="font-bold text-white">حالة النظام والتشخيص</span>
+                <span className="font-bold text-white">حالة النظام ({exchangeLabel})</span>
                 <button
                   type="button"
                   onClick={() => setDrawerOpen(false)}
@@ -417,6 +529,10 @@ export function TradingApp() {
               </div>
 
               <div className="space-y-2.5 text-xs">
+                <div className="flex justify-between">
+                  <span className="text-slate-400">المنصة النشطة:</span>
+                  <span className="text-white font-bold">{exchangeLabel} Futures</span>
+                </div>
                 <div className="flex justify-between">
                   <span className="text-slate-400">مصدر البيانات:</span>
                   <span className="text-cyan-300 font-mono">{data.source}</span>
@@ -434,7 +550,7 @@ export function TradingApp() {
                   </div>
                 )}
                 <div className="flex justify-between">
-                  <span className="text-slate-400">حساب Binance:</span>
+                  <span className="text-slate-400">حساب {exchangeLabel}:</span>
                   <span className={data.account.connected ? 'text-emerald-400' : 'text-rose-300'}>
                     {data.account.connected ? 'متصل ومصادق' : 'غير مربوط'}
                   </span>
@@ -463,58 +579,46 @@ export function TradingApp() {
                 )}
               </div>
 
-                {data.readiness && (
-                  <div className="space-y-1.5 pt-2 border-t border-slate-800">
-                    <div className="flex items-center justify-between text-[11px] font-semibold">
-                      <span className="text-slate-400">فحوصات الجاهزية للتداول:</span>
-                      <span className={data.readiness.isReadyToTrade ? 'text-emerald-400' : 'text-amber-300'}>
-                        {data.readiness.isReadyToTrade ? 'مكتمل' : 'غير مكتمل'}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-2 gap-1 text-[10px]">
-                      {(
-                        [
-                          ['REST', data.readiness.checks.binanceRestReady],
-                          ['الماسح', data.readiness.checks.universeReady],
-                          ['الشموع', data.readiness.checks.candlesReady],
-                          ['الدفتر L2', data.readiness.checks.orderbookReady],
-                          ['Market WS', data.readiness.checks.marketWsReady],
-                          ['الحساب', data.readiness.checks.accountReady],
-                          ['User Stream', data.readiness.checks.userStreamReady],
-                          ['المطابقة', data.readiness.checks.positionsReconciled],
-                          ['نموذج ML', data.readiness.checks.mlModelReady],
-                        ] as const
-                      ).map(([label, ok]) => (
-                        <div
-                          key={label}
-                          className={`flex items-center justify-between rounded px-2 py-1 ${
-                            ok ? 'bg-emerald-500/10 text-emerald-300' : 'bg-slate-900 text-slate-400'
-                          }`}
-                        >
-                          <span>{label}</span>
-                          <span>{ok ? '✓' : '✕'}</span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {data.notifications && data.notifications.length > 0 && (
+              {data.readiness && (
                 <div className="space-y-1.5 pt-2 border-t border-slate-800">
-                  <div className="text-[11px] font-semibold text-slate-400">أحدث الإشعارات:</div>
-                  {data.notifications.slice(0, 3).map((n) => (
-                    <div key={n.id} className="rounded-lg bg-slate-900/70 p-2 text-[11px]">
-                      <div className="font-semibold text-slate-200">{n.title}</div>
-                      <div className="text-slate-400 line-clamp-2">{n.body}</div>
-                    </div>
-                  ))}
+                  <div className="flex items-center justify-between text-[11px] font-semibold">
+                    <span className="text-slate-400">فحوصات الجاهزية ({exchangeLabel}):</span>
+                    <span className={data.readiness.isReadyToTrade ? 'text-emerald-400' : 'text-amber-300'}>
+                      {data.readiness.isReadyToTrade ? 'مكتمل' : 'غير مكتمل'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1 text-[10px]">
+                    {(
+                      [
+                        ['REST', data.readiness.checks.binanceRestReady],
+                        ['الماسح', data.readiness.checks.universeReady],
+                        ['الشموع', data.readiness.checks.candlesReady],
+                        ['الدفتر L2', data.readiness.checks.orderbookReady],
+                        ['Market WS', data.readiness.checks.marketWsReady],
+                        ['الحساب', data.readiness.checks.accountReady],
+                        ['User Stream', data.readiness.checks.userStreamReady],
+                        ['المطابقة', data.readiness.checks.positionsReconciled],
+                        ['نموذج ML', data.readiness.checks.mlModelReady],
+                      ] as const
+                    ).map(([label, ok]) => (
+                      <div
+                        key={label}
+                        className={`flex items-center justify-between rounded px-2 py-1 ${
+                          ok ? 'bg-emerald-500/10 text-emerald-300' : 'bg-slate-900 text-slate-400'
+                        }`}
+                      >
+                        <span>{label}</span>
+                        <span>{ok ? '✓' : '✕'}</span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
 
               <button
                 type="button"
                 onClick={() => {
-                  void fetchDashboard();
+                  void fetchDashboard(selectedExchange);
                   setDrawerOpen(false);
                 }}
                 className="w-full flex items-center justify-center gap-2 rounded-xl bg-slate-800 py-2.5 text-xs font-semibold text-white hover:bg-slate-700 min-h-[44px]"
@@ -558,10 +662,10 @@ export function TradingApp() {
           <div className="w-full max-w-sm glass-card rounded-2xl p-5 space-y-4">
             <div className="flex items-center gap-2 text-amber-300">
               <ShieldAlert className="w-5 h-5" />
-              <h3 className="font-bold text-base">تأكيد تفعيل التداول الحقيقي</h3>
+              <h3 className="font-bold text-base">تأكيد تفعيل التداول الحقيقي ({exchangeLabel})</h3>
             </div>
             <p className="text-xs text-slate-300 leading-relaxed">
-              سيقوم المحرك بإرسال أوامر فعلية إلى حساب Binance USDⓈ-M Futures الحقيقي عند تطابق شروط السيولة واحتمال ML ({(data.settings.minMlProbability * 100).toFixed(0)}%) ومخاطرة ({data.settings.maxRiskPerTradePct}%).
+              سيقوم محرك {exchangeLabel} بإرسال أوامر فعلية على حسابك الحقيقي عند تطابق شروط السيولة واحتمال ML ({(data.settings.minMlProbability * 100).toFixed(0)}%) ومخاطرة ({data.settings.maxRiskPerTradePct}%). ستستمر المنصة الأخرى بالعمل بالخلفية بشكل مستقل.
             </p>
             {data.readiness && !data.readiness.isReadyToTrade && (
               <div className="rounded-xl bg-amber-500/15 border border-amber-400/40 p-2.5 text-[11px] text-amber-200 space-y-1">
@@ -583,7 +687,9 @@ export function TradingApp() {
                 type="button"
                 disabled={controlBusy}
                 onClick={() => void handleEngineControl('START_TRADING')}
-                className="rounded-xl bg-emerald-500 text-slate-950 font-bold py-2.5 text-xs min-h-[44px]"
+                className={`rounded-xl font-bold py-2.5 text-xs min-h-[44px] ${
+                  isMexc ? 'bg-[#1972ff] text-white' : 'bg-emerald-500 text-slate-950'
+                }`}
               >
                 {controlBusy ? 'جاري التحقق...' : 'تأكيد التشغيل'}
               </button>
@@ -600,7 +706,7 @@ export function TradingApp() {
           <div className="w-full max-w-md glass-card rounded-t-3xl sm:rounded-2xl p-5 space-y-3">
             <div className="flex items-center justify-between border-b border-slate-800 pb-2">
               <span dir="ltr" className="font-bold text-white text-base">
-                {data.bestOpportunity.symbol} — {data.bestOpportunity.direction}
+                {data.bestOpportunity.symbol} — {data.bestOpportunity.direction} ({exchangeLabel})
               </span>
               <button
                 type="button"
@@ -648,6 +754,34 @@ export function TradingApp() {
                 </div>
               ))}
             </div>
+
+            {data.topCandidates && data.topCandidates.length > 0 && (
+              <div className="space-y-1.5 text-xs pt-1 border-t border-slate-800/80">
+                <div className="text-slate-400 font-semibold">ترتيب ماسح {exchangeLabel} الآن:</div>
+                <div className="max-h-40 overflow-y-auto space-y-1">
+                  {data.topCandidates.map((cand, idx) => (
+                    <div
+                      key={cand.symbol}
+                      className="flex items-center justify-between bg-slate-900/50 rounded-lg px-2.5 py-1.5 tabular-nums"
+                    >
+                      <span dir="ltr" className="font-semibold text-white">
+                        #{idx + 1} {cand.symbol}
+                      </span>
+                      <span
+                        dir="ltr"
+                        className={cand.priceChangePct24h >= 0 ? 'text-emerald-400' : 'text-rose-400'}
+                      >
+                        {cand.priceChangePct24h >= 0 ? '+' : ''}
+                        {cand.priceChangePct24h.toFixed(2)}%
+                      </span>
+                      <span dir="ltr" className="text-cyan-300 font-mono">
+                        {cand.scannerScore.toFixed(1)} · {cand.spreadBps.toFixed(1)}bps
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -659,7 +793,9 @@ export function TradingApp() {
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
           <div className="w-full max-w-md glass-card-cyan rounded-t-3xl sm:rounded-2xl p-5 space-y-3">
             <div className="flex items-center justify-between border-b border-slate-800 pb-2">
-              <span className="font-bold text-white">الصفقات المفتوحة ({data.openPositions.length})</span>
+              <span className="font-bold text-white">
+                الصفقات الحية المفتوحة ({exchangeLabel} · {data.openPositions.length})
+              </span>
               <button
                 type="button"
                 onClick={() => setShowPositionsModal(false)}
@@ -671,7 +807,7 @@ export function TradingApp() {
 
             {data.openPositions.length === 0 ? (
               <p className="text-xs text-slate-400 py-4 text-center">
-                لا توجد صفقات مفتوحة حالياً على Binance Futures.
+                لا توجد صفقات حية مفتوحة حالياً على {exchangeLabel} Futures.
               </p>
             ) : (
               <div className="space-y-2.5 max-h-[60vh] overflow-y-auto">
@@ -697,7 +833,7 @@ export function TradingApp() {
                         </span>
                       </div>
                       <div className="text-[11px] text-slate-400 tabular-nums">
-                        الدخول: {p.entryPrice} | المارك: {p.markPrice} | التصفية: {p.liquidationPrice}
+                        الدخول: {p.entryPrice} · المارك: {p.markPrice} · التصفية: {p.liquidationPrice}
                       </div>
                       {intel && (
                         <div className="rounded-lg bg-slate-950/70 border border-slate-800/80 p-2 text-[11px] space-y-1">

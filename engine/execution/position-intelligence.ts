@@ -68,14 +68,20 @@ export class PositionIntelligenceManager {
           ? book.midPrice
           : position.entryPrice;
 
-    const remainingNotional = Math.abs(position.quantity * markPrice);
+    const contractMult =
+      position.contractSize && position.contractSize > 0
+        ? position.contractSize
+        : spec?.contractSize && spec.contractSize > 0
+          ? spec.contractSize
+          : 1;
+    const remainingNotional = Math.abs(position.quantity * contractMult * markPrice);
     const grossUnrealizedPnl =
       position.direction === 'LONG'
-        ? (markPrice - position.entryPrice) * position.quantity
-        : (position.entryPrice - markPrice) * position.quantity;
+        ? (markPrice - position.entryPrice) * position.quantity * contractMult
+        : (position.entryPrice - markPrice) * position.quantity * contractMult;
 
     const takerRate = spec?.takerCommissionRate ?? 0.0005;
-    const entryNotional = Math.abs(position.quantity * position.entryPrice);
+    const entryNotional = Math.abs(position.quantity * contractMult * position.entryPrice);
     const estimatedEntryCostUsdt =
       (position.entryCommissionPaid ?? entryNotional * takerRate) +
       (position.entrySpreadCostEst ?? entryNotional * 0.0001);
@@ -108,7 +114,7 @@ export class PositionIntelligenceManager {
     const slDist = position.stopLossPrice
       ? Math.abs(position.entryPrice - position.stopLossPrice)
       : position.entryPrice * 0.0045;
-    const riskUnitUsdt = Math.max(0.01, slDist * position.quantity);
+    const riskUnitUsdt = Math.max(0.01, slDist * position.quantity * contractMult);
     const currentR = netUnrealizedPnl / riskUnitUsdt;
 
     const excursionPct =

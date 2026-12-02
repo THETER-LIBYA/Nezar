@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSupabaseServiceClient } from '@/lib/supabase/server';
-import { resolveServerBinanceClient } from '@/lib/server/binance-resolver';
+import { resolveServerExchangeClient } from '@/lib/server/exchange-resolver';
 import { fetchRealHistoricalKlines } from '@/engine/data/binance-public-data';
 import { runHistoricalBacktest, runPaperReplayWalkForward } from '@/engine/backtest/backtest-engine';
 import { GradientBoostedClassifier } from '@/engine/ml/gbdt';
@@ -12,6 +12,7 @@ import {
 } from '@/engine/ml/trainer';
 
 const MLActionSchema = z.object({
+  exchange: z.enum(['binance', 'mexc']).optional().default('binance'),
   action: z.enum(['TRAIN_WALK_FORWARD', 'ROLLBACK', 'PAPER_REPLAY_BACKTEST']),
   symbols: z.array(z.string()).optional(),
   targetVersion: z.string().optional(),
@@ -26,6 +27,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: false, error: 'طلب غير صالح.' }, { status: 400 });
     }
 
+    const exchange = parsed.data.exchange;
     const supabase = getSupabaseServiceClient();
 
     if (parsed.data.action === 'ROLLBACK') {
@@ -35,35 +37,41 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
-      await supabase.from('ml_models').update({ is_active: false }).neq('version', parsed.data.targetVersion);
+      await supabase
+        .from('ml_models')
+        .update({ is_active: false })
+        .eq('exchange_id', exchange)
+        .neq('version', parsed.data.targetVersion);
       const { error } = await supabase
         .from('ml_models')
         .update({ is_active: true, promoted_at: new Date().toISOString() })
+        .eq('exchange_id', exchange)
         .eq('version', parsed.data.targetVersion);
 
       if (error) {
         return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
       }
-      return NextResponse.json({ ok: true, activeVersion: parsed.data.targetVersion });
+      return NextResponse.json({ ok: true, exchange, activeVersion: parsed.data.targetVersion });
     }
 
-    const { client } = await resolveServerBinanceClient();
-    const symbols = parsed.data.symbols?.length ? parsed.data.symbols.slice(0, 3) : ['BTCUSDT', 'ETHUSDT'];
+    const { client } = await resolveServerExchangeClient(exchange);
+    const defaultSymbols = exchange === 'mexc' ? ['BTC_USDT', 'ETH_USDT'] : ['BTCUSDT', 'ETHUSDT'];
+    const symbols = parsed.data.symbols?.length ? parsed.data.symbols.slice(0, 3) : defaultSymbols;
 
     if (parsed.data.action === 'PAPER_REPLAY_BACKTEST') {
-      const sym = symbols[0] ?? 'BTCUSDT';
+      const sym = symbols[0] ?? defaultSymbols[0];
       const bars1m = parsed.data.bars1m ?? 1000;
       const [klines, c1h] = await Promise.all([
         fetchRealHistoricalKlines(client, sym, bars1m),
         client.getKlines(sym, '1h', Math.ceil(bars1m / 60) + 48),
       ]);
 
-      // Use active DB champion if present, otherwise full walk-forward replay split
       let activeClassifier: GradientBoostedClassifier | null = null;
       if (supabase) {
         const { data: activeRow } = await supabase
           .from('ml_models')
           .select('artifact')
+          .eq('exchange_id', exchange)
           .eq('is_active', true)
           .limit(1)
           .maybeSingle();
@@ -99,6 +107,7 @@ export async function POST(req: NextRequest) {
 
       return NextResponse.json({
         ok: true,
+        exchange,
         symbol: sym,
         candles1mCount: klines.candles1m.length,
         replayReport,
@@ -106,7 +115,7 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // TRAIN_WALK_FORWARD on real Binance USD-M Futures historical candles + Real Closed Trade Feedback
+    // TRAIN_WALK_FORWARD on exchange historical candles + isolated Real/Paper Trade Feedback
     const allSamples = [];
     for (const sym of symbols) {
       const [klines, c1h] = await Promise.all([
@@ -124,12 +133,12 @@ export async function POST(req: NextRequest) {
       allSamples.push(...samples);
     }
 
-    // Merge real closed trade samples from Supabase ml_features for closed-loop adaptive learning
     let realTradeSamplesCount = 0;
     if (supabase) {
       const { data: realFeatureRows } = await supabase
         .from('ml_features')
         .select('symbol, candle_close_time, strategy, direction, features, label, realized_r, early_exit_reason')
+        .eq('exchange_id', exchange)
         .not('label', 'is', null)
         .order('candle_close_time', { ascending: true })
         .limit(500);
@@ -144,19 +153,20 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(
         {
           ok: false,
+          exchange,
           error: `عدد العينات المستخرجة (${allSamples.length}) أقل من الحد الأدنى المطلوب للتحقق الزمني (60 عينة).`,
         },
         { status: 400 }
       );
     }
 
-    // Fetch current champion metrics if any
     let championMetrics = null;
     let prevVersion: string | null = null;
     if (supabase) {
       const { data: champ } = await supabase
         .from('ml_models')
         .select('*')
+        .eq('exchange_id', exchange)
         .eq('is_active', true)
         .limit(1)
         .maybeSingle();
@@ -178,7 +188,7 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const version = `gbdt-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}`;
+    const version = `${exchange}-gbdt-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}`;
     const result = runWalkForwardTraining({
       samples: allSamples,
       candidateVersion: version,
@@ -187,6 +197,7 @@ export async function POST(req: NextRequest) {
 
     if (supabase) {
       await supabase.from('ml_models').insert({
+        exchange_id: exchange,
         version: result.version,
         algorithm: 'GBDT_PLATT_CALIBRATED',
         is_active: result.promoted,
@@ -206,10 +217,15 @@ export async function POST(req: NextRequest) {
       });
 
       if (result.promoted) {
-        await supabase.from('ml_models').update({ is_active: false }).neq('version', result.version);
+        await supabase
+          .from('ml_models')
+          .update({ is_active: false })
+          .eq('exchange_id', exchange)
+          .neq('version', result.version);
       }
 
       await supabase.from('ml_training_runs').insert({
+        exchange_id: exchange,
         candidate_version: result.version,
         previous_champion_version: prevVersion,
         folds_count: result.foldsCount,
@@ -223,6 +239,7 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       ok: true,
+      exchange,
       version: result.version,
       samplesCount: allSamples.length,
       realTradeSamplesCount,

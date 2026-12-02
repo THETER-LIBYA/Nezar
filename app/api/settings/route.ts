@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { getSupabaseServiceClient } from '@/lib/supabase/server';
 
 const SettingsPatchSchema = z.object({
+  exchange: z.enum(['binance', 'mexc']).optional().default('binance'),
   maxRiskPerTradePct: z.number().min(0.1).max(5).optional(),
   maxDailyLossPct: z.number().min(0.5).max(25).optional(),
   maxOpenPositions: z.number().int().min(1).max(10).optional(),
@@ -36,6 +37,7 @@ export async function POST(req: NextRequest) {
     }
 
     const d = parsed.data;
+    const exchange = d.exchange;
     const dbPatch: Record<string, unknown> = { updated_by: 'dashboard' };
     if (d.maxRiskPerTradePct !== undefined) dbPatch.max_risk_per_trade_pct = d.maxRiskPerTradePct;
     if (d.maxDailyLossPct !== undefined) dbPatch.max_daily_loss_pct = d.maxDailyLossPct;
@@ -52,15 +54,27 @@ export async function POST(req: NextRequest) {
     if (d.enableLiquidityReversal !== undefined) dbPatch.enable_liquidity_reversal = d.enableLiquidityReversal;
     if (d.preferLowNominalPrice !== undefined) dbPatch.prefer_low_nominal_price = d.preferLowNominalPrice;
 
-    const { error } = await supabase
+    const scoped = await supabase
       .from('engine_settings')
-      .upsert({ profile_name: 'default', ...dbPatch }, { onConflict: 'profile_name' });
+      .upsert(
+        { profile_name: 'default', exchange_id: exchange, ...dbPatch },
+        { onConflict: 'exchange_id,profile_name' }
+      );
 
-    if (error) {
-      return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
+    if (scoped.error) {
+      if (exchange === 'binance') {
+        const legacy = await supabase
+          .from('engine_settings')
+          .upsert({ profile_name: 'default', ...dbPatch }, { onConflict: 'profile_name' });
+        if (legacy.error) {
+          return NextResponse.json({ ok: false, error: legacy.error.message }, { status: 500 });
+        }
+      } else {
+        return NextResponse.json({ ok: false, error: scoped.error.message }, { status: 500 });
+      }
     }
 
-    return NextResponse.json({ ok: true });
+    return NextResponse.json({ ok: true, exchange });
   } catch (err) {
     return NextResponse.json(
       { ok: false, error: err instanceof Error ? err.message : 'خطأ في حفظ الإعدادات' },

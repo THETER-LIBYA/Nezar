@@ -1,5 +1,5 @@
 import WebSocket from 'ws';
-import type { AggTradeEvent, Candle, Timeframe } from '../types';
+import type { AggTradeEvent, Candle, ExchangeId, Timeframe } from '../types';
 import { logEvent } from '../utils/logger';
 import type { DiffDepthEvent } from './orderbook';
 import type { BinanceFuturesRestClient } from './rest-client';
@@ -54,6 +54,7 @@ export interface WebSocketManagerOptions {
 }
 
 export class BinanceWebSocketManager {
+  public readonly exchangeId: ExchangeId = 'binance';
   private readonly wsBaseUrl: string;
   private readonly wsFactory: (url: string) => WebSocket;
   private readonly reconnectBaseDelayMs: number;
