@@ -514,6 +514,44 @@ export function DashboardHome({
       </div>
 
       {/* =====================================================================
+          DIAGNOSTIC NOTICE (Last risk rejection or small-account minNotional constraint)
+         ===================================================================== */}
+      {(() => {
+        const latestRejectedDb = data.recentSignals?.find((s) => s.status === 'REJECTED_RISK' && s.rejection_reason);
+        const rejectionReason = data.lastSignalRejection?.reason ?? latestRejectedDb?.rejection_reason ?? null;
+        const rejectionSymbol = data.lastSignalRejection?.symbol ?? latestRejectedDb?.symbol ?? null;
+        const smallOrderWarning =
+          isAccountConnected &&
+          estimatedPositionNotional !== null &&
+          estimatedPositionNotional > 0 &&
+          estimatedPositionNotional < 20;
+
+        if (!rejectionReason && !smallOrderWarning) return null;
+
+        return (
+          <div className="rounded-xl bg-amber-500/10 border border-amber-400/35 px-3.5 py-2.5 text-xs text-amber-100 space-y-1">
+            {smallOrderWarning && (
+              <div>
+                <span className="font-bold text-amber-300">ملاحظة حجم الصفقة الحية: </span>
+                <span>
+                  رصيدك الحالي ({account.availableBalance.toFixed(2)} USDT) مع مخاطرة {settings.maxRiskPerTradePct.toFixed(1)}% يعطي مركزاً بحدود{' '}
+                  <span dir="ltr" className="font-mono font-bold">{estimatedPositionNotional.toFixed(2)} USDT</span> — العقود التي حدّها الأدنى أكبر (مثل BTC=100 / ETH=20) تُرفض تلقائياً بينما العقود ذات الحد الأدنى 5 USDT فقط تبقى متاحة.
+                </span>
+              </div>
+            )}
+            {rejectionReason && (
+              <div className="text-[11px] text-amber-200/90">
+                <span className="font-semibold text-amber-300">
+                  آخر سبب رفض إشارة{rejectionSymbol ? ` (${formatSymbolDisplay(rejectionSymbol)})` : ''}:{' '}
+                </span>
+                <span dir="ltr" className="font-mono">{rejectionReason}</span>
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* =====================================================================
           AUTONOMOUS PAPER TRADING & ML INTELLIGENCE STRIP (Per Exchange)
          ===================================================================== */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

@@ -73,18 +73,28 @@ function evaluateMomentumHarvest(
   const atr = liquidityMap.atr1m;
 
   let direction: Direction | null = null;
+  const vwap = liquidityMap.vwap > 0 ? liquidityMap.vwap : last.close;
+  const neutralBullConfirm =
+    liquidityMap.trend15m === 'NEUTRAL' &&
+    last.close > vwap &&
+    orderflow.orderbookImbalanceL5 >= 0.05 &&
+    orderflow.tradeImbalance > 0.14;
+  const neutralBearConfirm =
+    liquidityMap.trend15m === 'NEUTRAL' &&
+    last.close < vwap &&
+    orderflow.orderbookImbalanceL5 <= -0.05 &&
+    orderflow.tradeImbalance < -0.14;
+
   if (
-    liquidityMap.trend15m === 'BULLISH' &&
     last.close > recentHigh &&
     last.close > last.open &&
-    orderflow.tradeImbalance > 0.12
+    ((liquidityMap.trend15m === 'BULLISH' && orderflow.tradeImbalance > 0.1) || neutralBullConfirm)
   ) {
     direction = 'LONG';
   } else if (
-    liquidityMap.trend15m === 'BEARISH' &&
     last.close < recentLow &&
     last.close < last.open &&
-    orderflow.tradeImbalance < -0.12
+    ((liquidityMap.trend15m === 'BEARISH' && orderflow.tradeImbalance < -0.1) || neutralBearConfirm)
   ) {
     direction = 'SHORT';
   }
@@ -169,7 +179,7 @@ function evaluateLiquidityReversal(
   const avgVol = closed1m.slice(-16, -1).reduce((s, c) => s + c.volume, 0) / 15;
 
   for (const lvl of liquidityMap.levels) {
-    if (lvl.type === 'VWAP') continue;
+    const isVwap = lvl.type === 'VWAP';
 
     // Bearish Sweep & Reclaim
     const sweptAboveLast = last.high > lvl.price + lvl.tolerance * 0.25 && last.close < lvl.price;
@@ -191,12 +201,15 @@ function evaluateLiquidityReversal(
       const wickToAtr = upperWick / atr;
       const volRatio = avgVol > 0 ? sweepCandle.volume / avgVol : 0;
 
+      const minWickRange = isVwap ? 0.38 : 0.3;
+      const minWickAtr = isVwap ? 0.42 : 0.35;
       if (
-        wickToRange >= 0.35 &&
-        wickToAtr >= 0.45 &&
-        volRatio >= 1.15 &&
-        (orderflow.tradeImbalance < -0.05 ||
-          (orderflow.absorptionScore > 0.35 && orderflow.absorptionBias !== 'BULLISH_ABSORPTION'))
+        wickToRange >= minWickRange &&
+        wickToAtr >= minWickAtr &&
+        volRatio >= 1.1 &&
+        (orderflow.tradeImbalance < -0.04 ||
+          orderflow.orderbookImbalanceL5 < -0.1 ||
+          (orderflow.absorptionScore > 0.3 && orderflow.absorptionBias !== 'BULLISH_ABSORPTION'))
       ) {
         const entryPrice = last.close;
         const stopPrice = Math.max(last.high, prev.high) + Math.max(atr * 0.35, spec.tickSize * 3);
@@ -279,12 +292,15 @@ function evaluateLiquidityReversal(
       const wickToAtr = lowerWick / atr;
       const volRatio = avgVol > 0 ? sweepCandle.volume / avgVol : 0;
 
+      const minWickRange = isVwap ? 0.38 : 0.3;
+      const minWickAtr = isVwap ? 0.42 : 0.35;
       if (
-        wickToRange >= 0.35 &&
-        wickToAtr >= 0.45 &&
-        volRatio >= 1.15 &&
-        (orderflow.tradeImbalance > 0.05 ||
-          (orderflow.absorptionScore > 0.35 && orderflow.absorptionBias !== 'BEARISH_ABSORPTION'))
+        wickToRange >= minWickRange &&
+        wickToAtr >= minWickAtr &&
+        volRatio >= 1.1 &&
+        (orderflow.tradeImbalance > 0.04 ||
+          orderflow.orderbookImbalanceL5 > 0.1 ||
+          (orderflow.absorptionScore > 0.3 && orderflow.absorptionBias !== 'BEARISH_ABSORPTION'))
       ) {
         const entryPrice = last.close;
         const stopPrice = Math.min(last.low, prev.low) - Math.max(atr * 0.35, spec.tickSize * 3);

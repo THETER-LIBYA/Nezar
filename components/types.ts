@@ -324,6 +324,13 @@ export interface DashboardData {
     scannerScore: number;
   }>;
   bestOpportunity: DashboardOpportunity | null;
+  lastSignalRejection?: {
+    symbol: string;
+    strategy: string;
+    direction: string;
+    reason: string;
+    rejectedAt: number;
+  } | null;
   tradeHistory: DashboardTradeRow[];
   recentSignals?: Array<{
     id: string;

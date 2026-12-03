@@ -38,6 +38,7 @@ export interface ScannerOptions {
   maxActiveSymbols: number;
   minQuoteVolume24h: number;
   preferLowNominalPrice: boolean;
+  maxAffordableNotional?: number;
 }
 
 export class UniverseScanner {
@@ -97,10 +98,24 @@ export class UniverseScanner {
         (LOW_NOMINAL_PRIORITY_SET.has(normalizedSym) || markPrice < 1.0);
       const lowNominalBonus = isLowNominal ? 4 : 0;
 
+      // For small accounts (e.g. $8 at 3x leverage), deprioritize contracts whose minNotional (e.g. BTC $100) exceeds account capacity
+      const unaffordablePenalty =
+        opts.maxAffordableNotional &&
+        opts.maxAffordableNotional > 0 &&
+        spec.minNotional > opts.maxAffordableNotional
+          ? -30
+          : 0;
+
       const scannerScore = Number(
         Math.max(
           0,
-          volScore + momentumScore + overextendedPenalty + tickEfficiency + fundingPenalty + lowNominalBonus
+          volScore +
+            momentumScore +
+            overextendedPenalty +
+            tickEfficiency +
+            fundingPenalty +
+            lowNominalBonus +
+            unaffordablePenalty
         ).toFixed(2)
       );
 

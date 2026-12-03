@@ -74,6 +74,13 @@ export class NizarQuantEngine {
   private activeSymbols: string[] = [];
   private topCandidates: ScannerCandidateSummary[] = [];
   private bestSignal: SignalCandidate | null = null;
+  private lastSignalRejection: {
+    symbol: string;
+    strategy: string;
+    direction: string;
+    reason: string;
+    rejectedAt: number;
+  } | null = null;
   private latestPositionIntel = new Map<string, PositionIntelligenceEvaluation>();
   private capabilities: ExchangeCapabilities | null = null;
 
@@ -694,10 +701,15 @@ export class NizarQuantEngine {
 
   private async refreshUniverseAndStreams(): Promise<void> {
     try {
+      const maxAffordableNotional =
+        this.account.connected && this.account.availableBalance > 0
+          ? this.account.availableBalance * this.settings.maxLeveragePolicy * 0.92
+          : undefined;
       this.topCandidates = await this.scanner.scanUniverse(this.contractSpecs, {
         maxActiveSymbols: 10,
         minQuoteVolume24h: this.exchangeId === 'mexc' ? 5_000_000 : 15_000_000,
         preferLowNominalPrice: this.settings.preferLowNominalPrice,
+        maxAffordableNotional,
       });
 
       const nextSymbols = this.topCandidates.map((c) => c.symbol);
@@ -713,7 +725,8 @@ export class NizarQuantEngine {
       const now = Date.now();
       await Promise.all(
         this.activeSymbols.map(async (sym) => {
-          if (!this.orderBooks.has(sym)) {
+          const existingOb = this.orderBooks.get(sym);
+          if (!existingOb) {
             this.orderBooks.set(
               sym,
               new SynchronizedOrderBook(sym, this.restClient, {
@@ -721,6 +734,11 @@ export class NizarQuantEngine {
                 onSyncStateChange: () => this.syncDerivedEngineState(),
               })
             );
+          } else {
+            const status = existingOb.getStatus();
+            if (!status.synced && !status.syncing && now - status.updatedAt > 20_000) {
+              void existingOb.invalidateAndResync('Periodic orderbook health recovery');
+            }
           }
 
           const lastCandleRefresh = this.candleRefreshedAt.get(sym) ?? 0;
@@ -1090,6 +1108,16 @@ export class NizarQuantEngine {
       adaptiveSlippageBps: this.orderManager.getExpectedSlippageBps(symbol),
     });
 
+    if (!riskEval.approved && riskEval.rejectionReason) {
+      this.lastSignalRejection = {
+        symbol: signal.symbol,
+        strategy: signal.strategy,
+        direction: signal.direction,
+        reason: riskEval.rejectionReason,
+        rejectedAt: Date.now(),
+      };
+    }
+
     const supabase = getSupabaseServiceClient();
     if (supabase) {
       await supabase.from('signals').insert({
@@ -1165,7 +1193,7 @@ export class NizarQuantEngine {
   }
 
   private async executeTrainingPipeline(): Promise<{ promoted: boolean; version: string; reason: string }> {
-    const trainSymbols = this.activeSymbols.slice(0, 3);
+    const trainSymbols = this.activeSymbols.slice(0, 4);
     if (trainSymbols.length === 0) {
       trainSymbols.push(...(this.exchangeId === 'mexc' ? ['BTC_USDT', 'ETH_USDT'] : ['BTCUSDT', 'ETHUSDT']));
     }
@@ -1173,7 +1201,7 @@ export class NizarQuantEngine {
     const allSamples = [];
     for (const sym of trainSymbols) {
       const [data, c1h] = await Promise.all([
-        fetchRealHistoricalKlines(this.restClient, sym, 600),
+        fetchRealHistoricalKlines(this.restClient, sym, 1000),
         this.restClient.getKlines(sym, '1h', 60),
       ]);
       const samples = buildLabeledSamplesFromCandles(
@@ -1441,6 +1469,7 @@ export class NizarQuantEngine {
       topCandidates: this.topCandidates,
       bestSignal: this.bestSignal,
       bestOpportunity,
+      lastSignalRejection: this.lastSignalRejection,
       activeModelVersion: this.activeModelVersion,
       rateLimit: this.restClient.getRateLimitState(),
     };

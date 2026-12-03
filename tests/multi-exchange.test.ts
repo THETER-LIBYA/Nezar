@@ -7,6 +7,7 @@ import { MexcFuturesRestClient } from '@/engine/mexc/rest-client';
 import { SerializedTrainingCoordinator } from '@/engine/ml/scheduler';
 import { AutonomousPaperTradingManager } from '@/engine/paper/paper-trader';
 import { evaluateRiskAndCosts } from '@/engine/risk/risk-engine';
+import { UniverseScanner } from '@/engine/scanner/universe-scanner';
 import { MultiExchangeEngineSupervisor } from '@/engine/supervisor';
 import { CANONICAL_ENGINE_SETTINGS } from '@/engine/config/defaults';
 import type { ContractSpec, OrderBookSnapshot, SignalCandidate } from '@/engine/types';
@@ -359,6 +360,83 @@ describe('Multi-Exchange Architecture (Binance USD-M + MEXC Futures)', () => {
     expect(mexcPaper.getOpenPositions()).toHaveLength(0);
     expect(mexcPaper.getAccountSnapshot().walletBalance).toBeGreaterThan(1000);
     expect(mexcPaper.getAccountSnapshot().tradesCount).toBe(1);
+
+    // Drifted ML score (e.g. 0.44) must NOT freeze autonomous paper exploration
+    const driftedSignal = { ...makeSignal('ETH_USDT', 'mexc', 2000), calibratedProbability: 0.44 };
+    const ethSpec = { ...spec, symbol: 'ETH_USDT', baseAsset: 'ETH', contractSize: 0.01, minNotional: 5 };
+    const ethBook = makeBook('ETH_USDT', 1999.5, 2000);
+    const explored = await mexcPaper.evaluateSignalEntry({
+      signal: driftedSignal,
+      spec: ethSpec,
+      book: ethBook,
+      settings: CANONICAL_ENGINE_SETTINGS,
+    });
+    expect(explored).not.toBeNull();
+    expect(explored?.mlPredictedProb).toBe(0.44);
+  });
+
+  it('UniverseScanner deprioritizes unaffordable minNotional contracts for small live accounts', async () => {
+    const scanner = new UniverseScanner({
+      getTicker24hr: async () => [
+        { symbol: 'BTCUSDT', priceChangePercent: -4.5, lastPrice: 60000, quoteVolume: 12_000_000_000 },
+        { symbol: 'DOGEUSDT', priceChangePercent: 6.2, lastPrice: 0.14, quoteVolume: 450_000_000 },
+      ],
+      getPremiumIndex: async () => [
+        { symbol: 'BTCUSDT', markPrice: 60000, lastFundingRate: 0.0001, nextFundingTime: 0 },
+        { symbol: 'DOGEUSDT', markPrice: 0.14, lastFundingRate: 0.0001, nextFundingTime: 0 },
+      ],
+    });
+    const baseSpec: ContractSpec = {
+      symbol: 'BTCUSDT',
+      baseAsset: 'BTC',
+      quoteAsset: 'USDT',
+      contractType: 'PERPETUAL',
+      status: 'TRADING',
+      pricePrecision: 2,
+      quantityPrecision: 3,
+      contractSize: 1,
+      tickSize: 0.1,
+      tickSizeStr: '0.1',
+      stepSize: 0.001,
+      stepSizeStr: '0.001',
+      minQty: 0.001,
+      maxQty: 1000,
+      marketStepSize: 0.001,
+      marketMinQty: 0.001,
+      minNotional: 100,
+      makerCommissionRate: 0.0002,
+      takerCommissionRate: 0.0005,
+      leverageBrackets: [],
+      maxLeverage: 20,
+      fundingRate: 0.0001,
+      nextFundingTime: 0,
+      updatedAt: 0,
+    };
+    const specs = new Map<string, ContractSpec>([
+      ['BTCUSDT', baseSpec],
+      [
+        'DOGEUSDT',
+        {
+          ...baseSpec,
+          symbol: 'DOGEUSDT',
+          baseAsset: 'DOGE',
+          tickSize: 0.00001,
+          tickSizeStr: '0.00001',
+          stepSize: 1,
+          stepSizeStr: '1',
+          minQty: 1,
+          minNotional: 5,
+        },
+      ],
+    ]);
+
+    const ranked = await scanner.scanUniverse(specs, {
+      maxActiveSymbols: 5,
+      minQuoteVolume24h: 10_000_000,
+      preferLowNominalPrice: true,
+      maxAffordableNotional: 22,
+    });
+    expect(ranked[0].symbol).toBe('DOGEUSDT');
   });
 
   it('MultiExchangeEngineSupervisor serves independent /health, /state?exchange=..., and /control per exchange', async () => {

@@ -160,14 +160,7 @@ export class AutonomousPaperTradingManager {
     if (this.positions.size >= settings.maxOpenPositions) return null;
     if (!book.synced || book.bestBid <= 0 || book.bestAsk <= 0) return null;
 
-    // Require minimum positive R:R; if ML champion is loaded respect a relaxed paper exploration threshold
-    if (
-      signal.calibratedProbability !== null &&
-      signal.calibratedProbability < Math.max(0.48, settings.minMlProbability - 0.06)
-    ) {
-      return null;
-    }
-
+    // Paper trading records signal.calibratedProbability for evaluation without letting a drifted ML model freeze exploration.
     const contractMult = getContractMultiplier(spec);
     const slippageMult = 0.00015; // 1.5 bps simulated taker slippage beyond top of book
     const rawFillPrice =
