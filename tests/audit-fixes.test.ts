@@ -34,6 +34,9 @@ import { dispatchNotification } from '@/engine/notifications/push-service';
 import { NizarQuantEngine } from '@/engine/index';
 import type { ContractSpec, OrderBookSnapshot, SignalCandidate } from '@/engine/types';
 import { resolveCanonicalSettings } from '@/engine/config/defaults';
+import { fetchRealHistoricalKlines } from '@/engine/data/binance-public-data';
+import { fitPlattScaler } from '@/engine/ml/gbdt';
+import { computePSI } from '@/engine/ml/metrics';
 
 function buildSpec(symbol: string, exchangeId: 'binance' | 'mexc' = 'binance'): ContractSpec {
   return {
@@ -700,5 +703,129 @@ describe('Deep Audit Fixes Verification', () => {
     expect(claimRes.ok).toBe(true);
     expect(await verifyOperatorPasscode('FirstRunPasscode99!')).toBe(true);
     expect(await verifyOperatorPasscode('WrongPasscode')).toBe(false);
+  });
+
+  it('Paginates historical klines >1500 bars, keeps Platt monotonic, stabilizes PSI against outliers, caps paper leverage margin, and preserves active ML champion in /api/dashboard', async () => {
+    // 1. Paginated historical klines beyond 1500 bars
+    const mockHistClient = {
+      exchangeId: 'binance' as const,
+      getKlines: vi.fn(async (_sym: string, interval: string, limit = 200, _st?: number, endTime?: number) => {
+        const step = interval === '1m' ? 60_000 : interval === '5m' ? 300_000 : 900_000;
+        const anchorEnd = endTime ?? 1_700_200_000_000;
+        const count = limit;
+        const start = anchorEnd - count * step;
+        return Array.from({ length: count }, (_, idx) => ({
+          openTime: start + idx * step,
+          closeTime: start + (idx + 1) * step - 1,
+          open: 100,
+          high: 101,
+          low: 99,
+          close: 100.5,
+          volume: 100,
+          quoteVolume: 10050,
+          trades: 20,
+          takerBuyBaseVolume: 55,
+          takerBuyQuoteVolume: 5527,
+          isClosed: true,
+        }));
+      }),
+    };
+    const hist = await fetchRealHistoricalKlines(mockHistClient, 'BTCUSDT', 3000);
+    expect(hist.candles1m.length).toBe(3000);
+    expect(hist.candles1m[0].openTime).toBeLessThan(hist.candles1m[2999].openTime);
+
+    // 2. Platt scaler never inverts slope (a >= 0.05) on noisy small slices
+    const noisyPlatt = fitPlattScaler([2.0, 1.5, 0.5, -0.5, -1.5, -2.0], [0, 0, 0, 1, 1, 1]);
+    expect(noisyPlatt.a).toBeGreaterThanOrEqual(0.05);
+
+    // 3. Quantile PSI does not blow up >2.0 from a single outlier in stationary distributions
+    const baseDist = Array.from({ length: 100 }, (_, i) => ((i % 20) - 10) * 0.0002);
+    baseDist[5] = 0.05; // single extreme candle return
+    const recentDist = Array.from({ length: 40 }, (_, i) => ((i % 20) - 10) * 0.0002);
+    expect(computePSI(baseDist, recentDist)).toBeLessThan(0.5);
+
+    // 4. Low leverage (2x) on paper account caps notional cleanly instead of failing margin check
+    const paper = new AutonomousPaperTradingManager('binance', 1000);
+    const spec = buildSpec('BTCUSDT');
+    const tightStopSignal = buildSignal('BTCUSDT', 'LONG', 100);
+    tightStopSignal.stopPrice = 99.85; // 0.15% tight stop -> unconstrained notional ~2000 > 1000*0.9 at 2x leverage
+    const lowLevSettings = resolveCanonicalSettings({ maxLeveragePolicy: 2, maxRiskPerTradePct: 0.5 });
+    const openedLowLev = await paper.evaluateSignalEntry({
+      signal: tightStopSignal,
+      spec,
+      book: buildBook('BTCUSDT', 100),
+      settings: lowLevSettings,
+    });
+    expect(openedLowLev).not.toBeNull();
+    expect(openedLowLev!.initialMargin).toBeLessThanOrEqual(900);
+
+    // 5. /api/dashboard merges active is_active champion even when omitted from recent 8 rows
+    process.env.DASHBOARD_ACCESS_KEY = 'MasterOperatorPass2026!';
+    const loginResp = await postSession(
+      new NextRequest('http://localhost/api/auth/session', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'LOGIN', passcode: 'MasterOperatorPass2026!' }),
+      })
+    );
+    const { sessionToken } = (await loginResp.json()) as { sessionToken: string };
+
+    mockSupabase.getSupabaseServiceClient.mockReturnValue({
+      from: vi.fn((table: string) => {
+        if (table === 'ml_models') {
+          let filteredActive = false;
+          const chain = {
+            select: vi.fn(() => chain),
+            eq: vi.fn((col: string, val: unknown) => {
+              if (col === 'is_active' && val === true) filteredActive = true;
+              return chain;
+            }),
+            order: vi.fn(() => chain),
+            limit: vi.fn(() => {
+              if (filteredActive) return chain;
+              return Promise.resolve({
+                data: [
+                  { version: 'rejected-newest', is_active: false, roc_auc: 0.39, brier_score: 0.28 },
+                ],
+                error: null,
+              });
+            }),
+            maybeSingle: vi.fn(async () => ({
+              data: { version: 'champ-older', is_active: true, roc_auc: 0.64, brier_score: 0.21 },
+              error: null,
+            })),
+          };
+          return chain;
+        }
+        const emptyChain = {
+          select: vi.fn(() => emptyChain),
+          eq: vi.fn(() => emptyChain),
+          order: vi.fn(() => emptyChain),
+          limit: vi.fn(() => emptyChain),
+          maybeSingle: vi.fn(async () => ({ data: null, error: null })),
+          then: (res: (v: unknown) => void) => res({ data: [], error: null }),
+        };
+        return emptyChain;
+      }),
+    });
+    mockExchangeResolver.resolveServerExchangeClient.mockResolvedValue({
+      client: {
+        hasCredentials: () => false,
+        getExchangeInfo: async () => new Map(),
+        getTicker24hr: async () => [],
+        getPremiumIndex: async () => [],
+        getCapabilities: () => ({ executionSupported: true }),
+      },
+      source: 'public_only',
+      maskedKey: null,
+    });
+
+    const dashResp = await getDashboard(
+      new NextRequest('http://localhost/api/dashboard?exchange=binance', {
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      })
+    );
+    expect(dashResp.status).toBe(200);
+    const dashJson = (await dashResp.json()) as { mlModels: Array<{ version: string; is_active: boolean }> };
+    expect(dashJson.mlModels.some((m) => m.version === 'champ-older' && m.is_active)).toBe(true);
   });
 });

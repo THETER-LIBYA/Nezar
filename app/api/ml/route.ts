@@ -18,7 +18,7 @@ const MLActionSchema = z.object({
   action: z.enum(['TRAIN_WALK_FORWARD', 'ROLLBACK', 'PAPER_REPLAY_BACKTEST']),
   symbols: z.array(z.string()).optional(),
   targetVersion: z.string().optional(),
-  bars1m: z.number().int().min(200).max(1500).optional(),
+  bars1m: z.number().int().min(200).max(4500).optional(),
 });
 
 export async function POST(req: NextRequest) {
@@ -67,7 +67,7 @@ export async function POST(req: NextRequest) {
 
     const { client } = await resolveServerExchangeClient(exchange);
     const defaultSymbols = exchange === 'mexc' ? ['BTC_USDT', 'ETH_USDT'] : ['BTCUSDT', 'ETHUSDT'];
-    const symbols = parsed.data.symbols?.length ? parsed.data.symbols.slice(0, 3) : defaultSymbols;
+    const symbols = parsed.data.symbols?.length ? parsed.data.symbols.slice(0, 4) : defaultSymbols;
 
     if (parsed.data.action === 'PAPER_REPLAY_BACKTEST') {
       const sym = symbols[0] ?? defaultSymbols[0];
@@ -128,10 +128,11 @@ export async function POST(req: NextRequest) {
 
     // TRAIN_WALK_FORWARD on exchange historical candles + isolated Real/Paper Trade Feedback
     const allSamples = [];
+    const trainBars1m = parsed.data.bars1m ?? 3000;
     for (const sym of symbols) {
       const [klines, c1h] = await Promise.all([
-        fetchRealHistoricalKlines(client, sym, parsed.data.bars1m ?? 800),
-        client.getKlines(sym, '1h', 60),
+        fetchRealHistoricalKlines(client, sym, trainBars1m),
+        client.getKlines(sym, '1h', 120),
       ]);
       const samples = buildLabeledSamplesFromCandles(
         sym,

@@ -70,6 +70,7 @@ export async function GET(req: NextRequest) {
     tradesRes,
     signalsRes,
     modelRes,
+    activeModelRes,
     runsRes,
     strategyMetricsRes,
     logsRes,
@@ -119,6 +120,30 @@ export async function GET(req: NextRequest) {
               )
               .order('created_at', { ascending: false })
               .limit(8)
+        ),
+        withExchangeFallback<DbRow>(
+          exchangeId,
+          () =>
+            supabase
+              .from('ml_models')
+              .select(
+                'version, algorithm, accuracy, precision_score, recall_score, f1_score, roc_auc, brier_score, ece_calibration, oos_profit_factor, oos_expected_value, drift_psi, is_active, created_at'
+              )
+              .eq('exchange_id', exchangeId)
+              .eq('is_active', true)
+              .order('created_at', { ascending: false })
+              .limit(1)
+              .maybeSingle(),
+          () =>
+            supabase
+              .from('ml_models')
+              .select(
+                'version, algorithm, accuracy, precision_score, recall_score, f1_score, roc_auc, brier_score, ece_calibration, oos_profit_factor, oos_expected_value, drift_psi, is_active, created_at'
+              )
+              .eq('is_active', true)
+              .order('created_at', { ascending: false })
+              .limit(1)
+              .maybeSingle()
         ),
         withExchangeFallback<DbRow[]>(
           exchangeId,
@@ -206,6 +231,7 @@ export async function GET(req: NextRequest) {
         emptyList,
         emptyList,
         emptyList,
+        emptyRow,
         emptyList,
         emptyList,
         emptyList,
@@ -311,6 +337,14 @@ export async function GET(req: NextRequest) {
     ) ?? null,
   };
 
+  const mergedMlModels: DbRow[] = (() => {
+    const recent = modelRes?.data ?? [];
+    const activeRow = activeModelRes?.data ?? null;
+    if (!activeRow) return recent;
+    if (recent.some((m) => m.version === activeRow.version)) return recent;
+    return [activeRow, ...recent];
+  })();
+
   // If Railway engine responded directly, merge with DB history and return immediately
   if (enginePayload) {
     return NextResponse.json({
@@ -323,7 +357,7 @@ export async function GET(req: NextRequest) {
       settings: settingsRes?.data ? settings : (enginePayload.settings ?? settings),
       tradeHistory: tradesRes?.data ?? [],
       recentSignals: signalsRes?.data ?? [],
-      mlModels: modelRes?.data ?? [],
+      mlModels: mergedMlModels,
       mlTrainingRuns: runsRes?.data ?? [],
       strategyMetrics: strategyMetricsRes?.data ?? [],
       riskEvents: logsRes?.data ?? [],
@@ -716,7 +750,7 @@ export async function GET(req: NextRequest) {
     bestOpportunity,
     tradeHistory: trades,
     recentSignals: signalsRes?.data ?? [],
-    mlModels: modelRes?.data ?? [],
+    mlModels: mergedMlModels,
     mlTrainingRuns: runsRes?.data ?? [],
     strategyMetrics: strategyMetricsRes?.data ?? [],
     riskEvents: logsRes?.data ?? [],

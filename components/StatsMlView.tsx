@@ -59,7 +59,7 @@ export function StatsMlView({ exchangeId, data, sessionToken, onAuthRequired, on
     }, []);
   }, [trades]);
 
-  const activeModel = data.mlModels.find((m) => m.is_active) ?? data.mlModels[0] ?? null;
+  const activeModel = data.mlModels.find((m) => m.is_active) ?? null;
   const paperAcct = data.paperTrading?.account;
   const paperWinRate =
     paperAcct && paperAcct.tradesCount > 0 ? (paperAcct.winsCount / paperAcct.tradesCount) * 100 : 0;
@@ -74,7 +74,8 @@ export function StatsMlView({ exchangeId, data, sessionToken, onAuthRequired, on
         body: JSON.stringify({
           exchange: exchangeId,
           action: 'TRAIN_WALK_FORWARD',
-          symbols: data.topCandidates?.slice(0, 2).map((c) => c.symbol) ?? defaultSymbols,
+          symbols: data.topCandidates?.slice(0, 4).map((c) => c.symbol) ?? defaultSymbols,
+          bars1m: 3000,
         }),
       });
       const json = (await resp.json()) as {
@@ -192,7 +193,11 @@ export function StatsMlView({ exchangeId, data, sessionToken, onAuthRequired, on
     }
   };
 
-  const latestSegmentMetrics = data.mlTrainingRuns?.[0]?.segment_metrics as
+  const matchingRun =
+    (activeModel ? data.mlTrainingRuns?.find((r) => r.candidate_version === activeModel.version) : undefined) ??
+    data.mlTrainingRuns?.find((r) => r.promoted);
+
+  const latestSegmentMetrics = matchingRun?.segment_metrics as
     | {
         byDirection?: Record<string, { rocAuc?: number; oosProfitFactor?: number; count?: number }>;
         byStrategy?: Record<string, { rocAuc?: number; oosProfitFactor?: number; count?: number }>;
@@ -437,7 +442,7 @@ export function StatsMlView({ exchangeId, data, sessionToken, onAuthRequired, on
           </div>
         )}
 
-        {data.mlModels.length > 1 && (
+        {data.mlModels.length > 0 && (data.mlModels.length > 1 || !activeModel) && (
           <div className="space-y-1.5 pt-1">
             <div className="text-xs text-slate-400 font-medium">سجل النسخ والتراجع ({exchangeLabel})</div>
             {data.mlModels.slice(0, 4).map((m) => (

@@ -182,6 +182,7 @@ export class AutonomousPaperTradingManager {
     const stopDistPct = fillPrice > 0 ? stopDist / fillPrice : 0;
     if (stopDistPct <= 0.0005 || stopDistPct > 0.05) return null;
 
+    const leverage = Math.max(1, Math.min(settings.maxLeveragePolicy, spec.maxLeverage));
     const riskBudget = Math.max(0.2, this.account.availableBalance * (settings.maxRiskPerTradePct / 100));
     const targetNotional = riskBudget / (stopDistPct + spec.takerCommissionRate * 2);
     const maxAggregate = this.account.walletBalance * (settings.maxAggregateExposurePct / 100);
@@ -189,14 +190,18 @@ export class AutonomousPaperTradingManager {
       (s, p) => s + p.quantity * p.contractSize * p.markPrice,
       0
     );
-    const cappedNotional = Math.min(targetNotional, Math.max(0, maxAggregate - usedExposure));
+    const maxMarginNotional = this.account.availableBalance * 0.85 * leverage;
+    const cappedNotional = Math.min(
+      targetNotional,
+      Math.max(0, maxAggregate - usedExposure),
+      maxMarginNotional
+    );
     if (cappedNotional < spec.minNotional) return null;
 
     const rawQty = cappedNotional / (fillPrice * contractMult);
     const check = validateOrderFilters(spec, rawQty, fillPrice, true);
     if (!check.valid) return null;
 
-    const leverage = Math.max(1, Math.min(settings.maxLeveragePolicy, spec.maxLeverage));
     const actualNotional = check.adjustedQty * contractMult * fillPrice;
     const initialMargin = actualNotional / leverage;
     if (initialMargin > this.account.availableBalance * 0.9) return null;

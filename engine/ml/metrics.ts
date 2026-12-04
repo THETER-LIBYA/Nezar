@@ -152,23 +152,32 @@ export function computeECE(yTrue: number[], yProb: number[], numBins = 10): numb
  */
 export function computePSI(expected: number[], actual: number[], bins = 10): number {
   if (expected.length < 10 || actual.length < 10) return 0;
-  const minVal = Math.min(...expected);
-  const maxVal = Math.max(...expected);
-  const span = Math.max(1e-9, maxVal - minVal);
+  const sorted = [...expected].sort((a, b) => a - b);
+  const edges: number[] = [];
+  for (let b = 1; b < bins; b++) {
+    const idx = Math.min(sorted.length - 1, Math.floor((b / bins) * sorted.length));
+    const edge = sorted[idx];
+    if (edges.length === 0 || edge > edges[edges.length - 1]) {
+      edges.push(edge);
+    }
+  }
+
+  // Fallback to min/max bins if expected distribution collapses to identical values
+  if (edges.length === 0) {
+    return 0;
+  }
+
+  const bucketCount = edges.length + 1;
+  const countInBucket = (arr: number[], b: number): number => {
+    const low = b === 0 ? Number.NEGATIVE_INFINITY : edges[b - 1];
+    const high = b === edges.length ? Number.POSITIVE_INFINITY : edges[b];
+    return arr.filter((v) => v >= low && v < high).length;
+  };
 
   let psi = 0;
-  for (let b = 0; b < bins; b++) {
-    const low = minVal + (b / bins) * span;
-    const high = minVal + ((b + 1) / bins) * span;
-    const expCnt = expected.filter((v) =>
-      b === bins - 1 ? v >= low && v <= high : v >= low && v < high
-    ).length;
-    const actCnt = actual.filter((v) =>
-      b === bins - 1 ? v >= low && v <= high : v >= low && v < high
-    ).length;
-
-    const expPct = Math.max(0.0001, expCnt / expected.length);
-    const actPct = Math.max(0.0001, actCnt / actual.length);
+  for (let b = 0; b < bucketCount; b++) {
+    const expPct = Math.max(0.005, countInBucket(expected, b) / expected.length);
+    const actPct = Math.max(0.005, countInBucket(actual, b) / actual.length);
     psi += (actPct - expPct) * Math.log(actPct / expPct);
   }
   return Number(Math.max(0, psi).toFixed(4));

@@ -13,8 +13,46 @@ export interface HistoricalKlineClient {
   ): Promise<Candle[]>;
 }
 
+async function fetchPaginatedKlines(
+  restClient: HistoricalKlineClient,
+  symbol: string,
+  interval: Timeframe,
+  targetBars: number,
+  maxPerRequest: number
+): Promise<Candle[]> {
+  const collected = new Map<number, Candle>();
+  let endTime: number | undefined;
+  const maxPages = Math.max(1, Math.ceil(targetBars / maxPerRequest));
+
+  for (let page = 0; page < maxPages; page++) {
+    const remaining = targetBars - collected.size;
+    if (remaining <= 0) break;
+    const reqLimit = Math.min(maxPerRequest, remaining);
+    const batch = await restClient.getKlines(symbol, interval, reqLimit, undefined, endTime);
+    if (!batch || batch.length === 0) break;
+
+    let added = 0;
+    let earliestOpenTime = Number.POSITIVE_INFINITY;
+    for (const c of batch) {
+      if (c.openTime < earliestOpenTime) earliestOpenTime = c.openTime;
+      if (!collected.has(c.openTime)) {
+        collected.set(c.openTime, c);
+        added++;
+      }
+    }
+
+    if (added === 0 || !Number.isFinite(earliestOpenTime) || batch.length < Math.min(reqLimit, 10)) {
+      break;
+    }
+    endTime = earliestOpenTime - 1;
+  }
+
+  return Array.from(collected.values()).sort((a, b) => a.openTime - b.openTime);
+}
+
 /**
- * Fetches real historical Futures candles from the exchange REST API (Binance or MEXC).
+ * Fetches real historical Futures candles from the exchange REST API (Binance or MEXC)
+ * with backward pagination so multi-day 1m/5m/15m histories can be retrieved cleanly.
  */
 export async function fetchRealHistoricalKlines(
   restClient: HistoricalKlineClient,
@@ -25,11 +63,15 @@ export async function fetchRealHistoricalKlines(
   candles5m: Candle[];
   candles15m: Candle[];
 }> {
-  const safeLimit = Math.min(1500, Math.max(120, bars1m));
+  const safeTarget1m = Math.min(4500, Math.max(120, bars1m));
+  const perReqMax = restClient.exchangeId === 'mexc' ? 1500 : 1500;
+  const target5m = Math.min(1500, Math.ceil(safeTarget1m / 5) + 40);
+  const target15m = Math.min(1000, Math.ceil(safeTarget1m / 15) + 40);
+
   const [candles1m, candles5m, candles15m] = await Promise.all([
-    restClient.getKlines(symbol, '1m', safeLimit),
-    restClient.getKlines(symbol, '5m', Math.ceil(safeLimit / 5) + 30),
-    restClient.getKlines(symbol, '15m', Math.ceil(safeLimit / 15) + 30),
+    fetchPaginatedKlines(restClient, symbol, '1m', safeTarget1m, perReqMax),
+    fetchPaginatedKlines(restClient, symbol, '5m', target5m, perReqMax),
+    fetchPaginatedKlines(restClient, symbol, '15m', target15m, perReqMax),
   ]);
 
   logEvent('INFO', 'historical_data', 'Fetched real Futures historical klines', {

@@ -523,6 +523,18 @@ export class NizarQuantEngine {
         this.mlStatus.driftPsi > 0.25 ? 'CRITICAL' : this.mlStatus.driftPsi > 0.12 ? 'WARNING' : 'OK';
       this.mlStatus.dataQualityOk = true;
       this.mlStatus.lastTrainingReason = `تم تحميل النموذج النشط لمنصة ${this.exchangeId.toUpperCase()}.`;
+      try {
+        const { count: closedSamplesCount } = await supabase
+          .from('ml_features')
+          .select('id', { count: 'exact', head: true })
+          .eq('exchange_id', this.exchangeId)
+          .not('label', 'is', null);
+        if (typeof closedSamplesCount === 'number' && closedSamplesCount > 0) {
+          this.mlStatus.realTradeSamplesCount = closedSamplesCount;
+        }
+      } catch {
+        // Non-fatal optional count enrichment
+      }
       logEvent('INFO', 'ml_registry', `Loaded active ML champion model [${this.exchangeId}]`, {
         exchangeId: this.exchangeId,
         version: this.activeModelVersion,
@@ -787,15 +799,18 @@ export class NizarQuantEngine {
           }
 
           const lastCandleRefresh = this.candleRefreshedAt.get(sym) ?? 0;
-          const needsRefresh =
-            !this.candles.has(sym) || (this.exchangeId === 'mexc' && now - lastCandleRefresh > 5 * 60_000);
+          const existingStore = this.candles.get(sym);
+          const needsFullRefresh =
+            !existingStore || (this.exchangeId === 'mexc' && now - lastCandleRefresh > 5 * 60_000);
+          const needs1hRefresh =
+            !needsFullRefresh && this.exchangeId === 'binance' && now - lastCandleRefresh > 15 * 60_000;
 
-          if (needsRefresh) {
+          if (needsFullRefresh) {
             const [c1, c5, c15, c1h] = await Promise.all([
               this.restClient.getKlines(sym, '1m', 120),
               this.restClient.getKlines(sym, '5m', 100),
               this.restClient.getKlines(sym, '15m', 80),
-              this.restClient.getKlines(sym, '1h', 60),
+              this.restClient.getKlines(sym, '1h', 72),
             ]);
             this.candles.set(sym, {
               '1m': c1,
@@ -804,6 +819,12 @@ export class NizarQuantEngine {
               '1h': c1h,
               '1d': [],
             });
+            this.candleRefreshedAt.set(sym, now);
+          } else if (needs1hRefresh && existingStore) {
+            const c1h = await this.restClient.getKlines(sym, '1h', 72);
+            if (c1h.length > 0) {
+              existingStore['1h'] = c1h;
+            }
             this.candleRefreshedAt.set(sym, now);
           }
           await this.syncSymbolCommissionAndOI(sym);
@@ -1252,8 +1273,8 @@ export class NizarQuantEngine {
     const allSamples = [];
     for (const sym of trainSymbols) {
       const [data, c1h] = await Promise.all([
-        fetchRealHistoricalKlines(this.restClient, sym, 1000),
-        this.restClient.getKlines(sym, '1h', 60),
+        fetchRealHistoricalKlines(this.restClient, sym, 3000),
+        this.restClient.getKlines(sym, '1h', 120),
       ]);
       const samples = buildLabeledSamplesFromCandles(
         sym,

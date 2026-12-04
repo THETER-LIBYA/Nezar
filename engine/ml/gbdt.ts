@@ -32,12 +32,12 @@ export interface GBDTHyperparams {
 }
 
 const DEFAULT_PARAMS: GBDTHyperparams = {
-  numTrees: 40,
-  maxDepth: 3,
-  learningRate: 0.08,
-  l2Reg: 2.0,
-  minChildWeight: 5.0,
-  gamma: 0.1,
+  numTrees: 24,
+  maxDepth: 2,
+  learningRate: 0.06,
+  l2Reg: 6.0,
+  minChildWeight: 10.0,
+  gamma: 0.25,
 };
 
 function sigmoid(x: number): number {
@@ -160,8 +160,10 @@ export function fitPlattScaler(rawLogits: number[], labels: number[]): PlattScal
       gradA += diff * rawLogits[i];
       gradB += diff;
     }
-    a -= (lr * (gradA + 0.01 * (a - 1))) / n;
-    b -= (lr * (gradB + 0.01 * b)) / n;
+    a -= (lr * (gradA + 0.05 * (a - 1))) / n;
+    b -= (lr * (gradB + 0.02 * b)) / n;
+    // Calibration must remain strictly monotonic (never flip rank order on noisy small slices)
+    a = Math.max(0.05, Math.min(3.5, a));
   }
 
   return { a, b };
@@ -216,6 +218,45 @@ export class GradientBoostedClassifier {
 
     const posRate = Math.max(0.05, Math.min(0.95, y.reduce((s, v) => s + v, 0) / n));
     const baseScore = Math.log(posRate / (1 - posRate));
+
+    // Estimate Platt calibration on genuine out-of-sample chronological tail logits when n >= 80
+    // so calibration dampens rather than amplifies in-sample tree overconfidence.
+    let platt: PlattScaler = { a: 1, b: 0 };
+    if (n >= 80) {
+      const valSplit = Math.floor(n * 0.72);
+      const trX = X.slice(0, valSplit);
+      const trY = y.slice(0, valSplit);
+      const valX = X.slice(valSplit);
+      const valY = y.slice(valSplit);
+      const trPos = Math.max(0.05, Math.min(0.95, trY.reduce((s, v) => s + v, 0) / trX.length));
+      const trBase = Math.log(trPos / (1 - trPos));
+      const trPreds = new Array<number>(trX.length).fill(trBase);
+      const valTrees: TreeNode[] = [];
+      const trIndices = Array.from({ length: trX.length }, (_, i) => i);
+
+      for (let m = 0; m < params.numTrees; m++) {
+        const g = new Array<number>(trX.length);
+        const h = new Array<number>(trX.length);
+        for (let i = 0; i < trX.length; i++) {
+          const p = sigmoid(trPreds[i]);
+          g[i] = p - trY[i];
+          h[i] = Math.max(1e-6, p * (1 - p));
+        }
+        const tree = buildTree(trX, g, h, trIndices, 0, params);
+        valTrees.push(tree);
+        for (let i = 0; i < trX.length; i++) {
+          trPreds[i] += params.learningRate * predictTree(tree, trX[i]);
+        }
+      }
+
+      const valLogits = valX.map((row) => {
+        let s = trBase;
+        for (const t of valTrees) s += params.learningRate * predictTree(t, row);
+        return s;
+      });
+      platt = fitPlattScaler(valLogits, valY);
+    }
+
     const rawPreds = new Array<number>(n).fill(baseScore);
     const trees: TreeNode[] = [];
     const allIndices = Array.from({ length: n }, (_, i) => i);
@@ -238,9 +279,9 @@ export class GradientBoostedClassifier {
       }
     }
 
-    // Calibrate on chronological tail 20% or full fit logits if small
-    const calStart = Math.floor(n * 0.75);
-    const platt = fitPlattScaler(rawPreds.slice(calStart), y.slice(calStart));
+    if (n < 80) {
+      platt = fitPlattScaler(rawPreds, y);
+    }
 
     this.artifact = {
       version,

@@ -355,9 +355,9 @@ describe('Phase 5: Order Book Synchronization & WebSocket Resync', () => {
     expect(mockRest.getDepth).toHaveBeenCalledTimes(1);
   });
 
-  it('9. BinanceWebSocketManager marks all symbols unsynced on close and resyncs ALL symbols on reconnect', async () => {
+  it('9. BinanceWebSocketManager connects /public and /market streams, marks unsynced on close, and resyncs ALL symbols on reconnect', async () => {
     vi.useFakeTimers();
-    const sockets: MockSocket[] = [];
+    const sockets: Array<{ url: string; socket: MockSocket }> = [];
     const mockRest = {
       hasCredentials: () => false,
       getDepth: vi.fn(async (sym: string) => ({
@@ -394,9 +394,9 @@ describe('Phase 5: Order Book Synchronization & WebSocket Resync', () => {
         },
       },
       {
-        wsFactory: () => {
+        wsFactory: (url: string) => {
           const s = new MockSocket();
-          sockets.push(s);
+          sockets.push({ url, socket: s });
           return s as unknown as WebSocket;
         },
         reconnectBaseDelayMs: 50,
@@ -404,20 +404,33 @@ describe('Phase 5: Order Book Synchronization & WebSocket Resync', () => {
     );
 
     await wsMgr.setMarketSubscriptions(['BTCUSDT', 'ETHUSDT']);
-    expect(sockets).toHaveLength(1);
-    sockets[0].simulateOpen();
+    expect(sockets).toHaveLength(2);
+    expect(sockets.some((entry) => entry.url.includes('/public/stream?streams=') && entry.url.includes('@depth@100ms'))).toBe(true);
+    expect(
+      sockets.some(
+        (entry) =>
+          entry.url.includes('/market/stream?streams=') &&
+          entry.url.includes('@kline_1m') &&
+          entry.url.includes('@aggTrade')
+      )
+    ).toBe(true);
+
+    sockets[0].socket.simulateOpen();
+    sockets[1].socket.simulateOpen();
+    expect(wsMgr.isMarketConnected()).toBe(true);
     expect(books.get('BTCUSDT')!.isSynced()).toBe(true);
     expect(books.get('ETHUSDT')!.isSynced()).toBe(true);
 
-    // Simulate WS drop -> all orderbooks MUST become unsynced immediately
-    sockets[0].close();
+    // Simulate /public WS drop -> all orderbooks MUST become unsynced immediately
+    sockets[0].socket.close();
+    expect(wsMgr.isMarketConnected()).toBe(false);
     expect(books.get('BTCUSDT')!.isSynced()).toBe(false);
     expect(books.get('ETHUSDT')!.isSynced()).toBe(false);
 
-    // Advance reconnect timer -> new WS connects with isReconnect=true -> invalidateAndResync across ALL symbols!
+    // Advance reconnect timer -> new /public WS connects with isReconnect=true -> invalidateAndResync across ALL symbols!
     await vi.advanceTimersByTimeAsync(75);
-    expect(sockets).toHaveLength(2);
-    sockets[1].simulateOpen();
+    expect(sockets).toHaveLength(3);
+    sockets[2].socket.simulateOpen();
     await vi.advanceTimersByTimeAsync(10);
 
     expect(mockRest.getDepth).toHaveBeenCalledWith('BTCUSDT', 1000);

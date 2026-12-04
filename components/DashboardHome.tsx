@@ -600,26 +600,35 @@ export function DashboardHome({
           onClick={onOpenStats}
           className="glass-card-cyan rounded-2xl p-3.5 text-right hover:border-cyan-400/45 transition-colors"
         >
-          <div className="flex items-center justify-between mb-2">
-            <div className="flex items-center gap-1.5 text-xs font-bold text-white">
-              <Brain className="w-4 h-4 text-cyan-400" />
-              <span>التدريب الذاتي والانجراف ({exchangeLabel})</span>
-            </div>
-            <span dir="ltr" className="text-[11px] font-mono text-slate-300">
-              {mlStatus?.lastTrainingStatus ?? (data.mlModels[0]?.is_active ? 'PROMOTED' : 'IDLE')}
-            </span>
-          </div>
-          <div className="flex items-center justify-between text-xs text-slate-300 gap-2">
-            <span className="truncate">
-              {mlStatus?.lastTrainingReason ??
-                (data.mlModels[0]?.version
-                  ? `النموذج النشط: ${data.mlModels[0].version}`
-                  : 'جدولة Walk-Forward تعمل ذاتياً بالخلفية.')}
-            </span>
-            <span dir="ltr" className="font-mono text-[11px] text-emerald-300 whitespace-nowrap shrink-0 tabular-nums">
-              PSI {(mlStatus?.driftPsi ?? Number(data.mlModels[0]?.drift_psi ?? 0)).toFixed(2)}
-            </span>
-          </div>
+          {(() => {
+            const activeMlModel = data.mlModels.find((m) => m.is_active) ?? null;
+            const statusText = mlStatus?.lastTrainingStatus ?? (activeMlModel ? 'PROMOTED' : 'IDLE');
+            const reasonText =
+              mlStatus?.lastTrainingReason ??
+              (activeMlModel
+                ? `النموذج النشط: ${activeMlModel.version}`
+                : 'جدولة Walk-Forward تعمل ذاتياً بالخلفية.');
+            const psiVal = mlStatus?.driftPsi ?? (activeMlModel ? Number(activeMlModel.drift_psi ?? 0) : 0);
+            return (
+              <>
+                <div className="flex items-center justify-between mb-2">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+                    <Brain className="w-4 h-4 text-cyan-400" />
+                    <span>التدريب الذاتي والانجراف ({exchangeLabel})</span>
+                  </div>
+                  <span dir="ltr" className="text-[11px] font-mono text-slate-300">
+                    {statusText}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-xs text-slate-300 gap-2">
+                  <span className="truncate">{reasonText}</span>
+                  <span dir="ltr" className="font-mono text-[11px] text-emerald-300 whitespace-nowrap shrink-0 tabular-nums">
+                    PSI {psiVal.toFixed(2)}
+                  </span>
+                </div>
+              </>
+            );
+          })()}
         </button>
       </div>
 

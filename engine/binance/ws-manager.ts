@@ -58,19 +58,33 @@ export class BinanceWebSocketManager {
   private readonly wsBaseUrl: string;
   private readonly wsFactory: (url: string) => WebSocket;
   private readonly reconnectBaseDelayMs: number;
+
+  // Binance USDS-M Futures routes depth/bookTicker via /public and klines/aggTrade/markPrice via /market
+  private publicWs: WebSocket | null = null;
   private marketWs: WebSocket | null = null;
   private userWs: WebSocket | null = null;
-  private subscribedStreams = new Set<string>();
+
+  private subscribedPublicStreams = new Set<string>();
+  private subscribedMarketStreams = new Set<string>();
+
+  private publicConnected = false;
   private marketConnected = false;
   private userConnected = false;
+  private hasOpenedPublicStreamOnce = false;
   private hasOpenedMarketStreamOnce = false;
+
+  private publicLastMsgAt = 0;
   private marketLastMsgAt = 0;
   private userLastMsgAt = 0;
+
   private listenKey: string | null = null;
   private listenKeyTimer: ReturnType<typeof setInterval> | null = null;
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private publicReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private marketReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private userReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private publicReconnectAttempts = 0;
   private marketReconnectAttempts = 0;
   private userReconnectAttempts = 0;
   private shuttingDown = false;
@@ -80,13 +94,14 @@ export class BinanceWebSocketManager {
     private readonly handlers: StreamHandlers,
     options: WebSocketManagerOptions = {}
   ) {
-    this.wsBaseUrl = (process.env.BINANCE_WS_URL ?? 'wss://fstream.binance.com').replace(/\/+$/, '');
+    const rawBase = (process.env.BINANCE_WS_URL ?? 'wss://fstream.binance.com').replace(/\/+$/, '');
+    this.wsBaseUrl = rawBase.replace(/\/(public|market|private)$/i, '');
     this.wsFactory = options.wsFactory ?? ((url: string) => new WebSocket(url));
     this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? 1000;
   }
 
   public isMarketConnected(): boolean {
-    return this.marketConnected;
+    return this.marketConnected && this.publicConnected;
   }
 
   public isUserConnected(): boolean {
@@ -94,11 +109,14 @@ export class BinanceWebSocketManager {
   }
 
   public getLastMarketMessageAt(): number {
-    return this.marketLastMsgAt;
+    if (this.marketLastMsgAt <= 0 || this.publicLastMsgAt <= 0) {
+      return 0;
+    }
+    return Math.min(this.marketLastMsgAt, this.publicLastMsgAt);
   }
 
   public getSubscribedCount(): number {
-    return this.subscribedStreams.size;
+    return this.subscribedPublicStreams.size + this.subscribedMarketStreams.size;
   }
 
   public startWatchdog(): void {
@@ -106,9 +124,16 @@ export class BinanceWebSocketManager {
     this.watchdogTimer = setInterval(() => {
       if (this.shuttingDown) return;
       const now = Date.now();
+      if (this.publicConnected && this.publicLastMsgAt > 0 && now - this.publicLastMsgAt > 20_000) {
+        logEvent('WARN', 'binance_ws', 'Public depth stream silent >20s; forcing reconnect');
+        this.publicWs?.terminate();
+      }
       if (this.marketConnected && this.marketLastMsgAt > 0 && now - this.marketLastMsgAt > 20_000) {
-        logEvent('WARN', 'binance_ws', 'Market stream silent >20s; forcing reconnect');
+        logEvent('WARN', 'binance_ws', 'Market stream (klines/aggTrade/markPrice) silent >20s; forcing reconnect');
         this.marketWs?.terminate();
+      }
+      if (this.publicWs && this.publicWs.readyState === WebSocket.OPEN) {
+        this.publicWs.ping();
       }
       if (this.marketWs && this.marketWs.readyState === WebSocket.OPEN) {
         this.marketWs.ping();
@@ -120,41 +145,47 @@ export class BinanceWebSocketManager {
   }
 
   public async setMarketSubscriptions(symbols: string[]): Promise<void> {
-    const desired = new Set<string>();
+    const desiredPublic = new Set<string>();
+    const desiredMarket = new Set<string>();
+
     for (const sym of symbols) {
       const lower = sym.toLowerCase();
-      desired.add(`${lower}@kline_1m`);
-      desired.add(`${lower}@kline_5m`);
-      desired.add(`${lower}@kline_15m`);
-      desired.add(`${lower}@aggTrade`);
-      desired.add(`${lower}@depth@100ms`);
-      desired.add(`${lower}@markPrice@1s`);
+      desiredPublic.add(`${lower}@depth@100ms`);
+      desiredMarket.add(`${lower}@kline_1m`);
+      desiredMarket.add(`${lower}@kline_5m`);
+      desiredMarket.add(`${lower}@kline_15m`);
+      desiredMarket.add(`${lower}@aggTrade`);
+      desiredMarket.add(`${lower}@markPrice@1s`);
     }
 
-    const toUnsubscribe = Array.from(this.subscribedStreams).filter((s) => !desired.has(s));
-    const toSubscribe = Array.from(desired).filter((s) => !this.subscribedStreams.has(s));
+    const publicUnsub = Array.from(this.subscribedPublicStreams).filter((s) => !desiredPublic.has(s));
+    const publicSub = Array.from(desiredPublic).filter((s) => !this.subscribedPublicStreams.has(s));
+    this.subscribedPublicStreams = desiredPublic;
 
-    this.subscribedStreams = desired;
+    const marketUnsub = Array.from(this.subscribedMarketStreams).filter((s) => !desiredMarket.has(s));
+    const marketSub = Array.from(desiredMarket).filter((s) => !this.subscribedMarketStreams.has(s));
+    this.subscribedMarketStreams = desiredMarket;
+
+    if (!this.publicWs || this.publicWs.readyState !== WebSocket.OPEN) {
+      this.connectPublicStream();
+    } else {
+      if (publicUnsub.length > 0) this.sendControl(this.publicWs, 'UNSUBSCRIBE', publicUnsub);
+      if (publicSub.length > 0) this.sendControl(this.publicWs, 'SUBSCRIBE', publicSub);
+    }
 
     if (!this.marketWs || this.marketWs.readyState !== WebSocket.OPEN) {
       this.connectMarketStream();
-      return;
-    }
-
-    if (toUnsubscribe.length > 0) {
-      this.sendMarketControl('UNSUBSCRIBE', toUnsubscribe);
-    }
-    if (toSubscribe.length > 0) {
-      this.sendMarketControl('SUBSCRIBE', toSubscribe);
+    } else {
+      if (marketUnsub.length > 0) this.sendControl(this.marketWs, 'UNSUBSCRIBE', marketUnsub);
+      if (marketSub.length > 0) this.sendControl(this.marketWs, 'SUBSCRIBE', marketSub);
     }
   }
 
-  private sendMarketControl(method: 'SUBSCRIBE' | 'UNSUBSCRIBE', params: string[]): void {
-    if (!this.marketWs || this.marketWs.readyState !== WebSocket.OPEN) return;
-    // Chunk per Binance WebSocket control frame safety (< 200 streams per message)
+  private sendControl(ws: WebSocket | null, method: 'SUBSCRIBE' | 'UNSUBSCRIBE', params: string[]): void {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
     for (let i = 0; i < params.length; i += 100) {
       const chunk = params.slice(i, i + 100);
-      this.marketWs.send(
+      ws.send(
         JSON.stringify({
           method,
           params: chunk,
@@ -164,9 +195,86 @@ export class BinanceWebSocketManager {
     }
   }
 
+  private connectPublicStream(): void {
+    if (this.shuttingDown) return;
+    if (
+      this.publicWs &&
+      (this.publicWs.readyState === WebSocket.OPEN || this.publicWs.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
+
+    if (this.publicReconnectTimer) {
+      clearTimeout(this.publicReconnectTimer);
+      this.publicReconnectTimer = null;
+    }
+
+    const initialStreams = Array.from(this.subscribedPublicStreams).slice(0, 150);
+    const url =
+      initialStreams.length > 0
+        ? `${this.wsBaseUrl}/public/stream?streams=${initialStreams.join('/')}`
+        : `${this.wsBaseUrl}/public/stream`;
+
+    const ws = this.wsFactory(url);
+    this.publicWs = ws;
+
+    ws.on('open', () => {
+      const isReconnect = this.hasOpenedPublicStreamOnce;
+      this.hasOpenedPublicStreamOnce = true;
+      this.publicConnected = true;
+      this.publicReconnectAttempts = 0;
+      this.publicLastMsgAt = Date.now();
+      this.handlers.onMarketStreamStateChange?.(this.isMarketConnected() || this.publicConnected, isReconnect);
+      logEvent(
+        'INFO',
+        'binance_ws',
+        isReconnect ? 'Public depth WebSocket stream reconnected' : 'Public depth WebSocket stream connected',
+        { streams: this.subscribedPublicStreams.size, isReconnect }
+      );
+
+      const remaining = Array.from(this.subscribedPublicStreams).slice(150);
+      if (remaining.length > 0) {
+        this.sendControl(ws, 'SUBSCRIBE', remaining);
+      }
+    });
+
+    ws.on('message', (raw: WebSocket.RawData) => {
+      this.publicLastMsgAt = Date.now();
+      try {
+        const msg = JSON.parse(raw.toString()) as { stream?: string; data?: Record<string, unknown> };
+        if (msg.stream && msg.data) {
+          this.dispatchMarketMessage(msg.stream, msg.data);
+        }
+      } catch {
+        // Ignore control ack frames or malformed ping frames
+      }
+    });
+
+    ws.on('close', () => {
+      this.publicConnected = false;
+      this.publicWs = null;
+      this.handlers.onMarketStreamStateChange?.(false, false);
+      if (!this.shuttingDown) {
+        const delay = Math.min(30_000, this.reconnectBaseDelayMs * Math.pow(2, this.publicReconnectAttempts++));
+        logEvent('WARN', 'binance_ws', `Public depth WS disconnected; reconnecting in ${delay}ms`);
+        this.publicReconnectTimer = setTimeout(() => {
+          this.publicReconnectTimer = null;
+          this.connectPublicStream();
+        }, delay);
+      }
+    });
+
+    ws.on('error', (err) => {
+      logEvent('ERROR', 'binance_ws', 'Public depth WS error', { error: err.message });
+    });
+  }
+
   public connectMarketStream(): void {
     if (this.shuttingDown) return;
-    if (this.marketWs && (this.marketWs.readyState === WebSocket.OPEN || this.marketWs.readyState === WebSocket.CONNECTING)) {
+    if (
+      this.marketWs &&
+      (this.marketWs.readyState === WebSocket.OPEN || this.marketWs.readyState === WebSocket.CONNECTING)
+    ) {
       return;
     }
 
@@ -175,11 +283,15 @@ export class BinanceWebSocketManager {
       this.marketReconnectTimer = null;
     }
 
-    const initialStreams = Array.from(this.subscribedStreams).slice(0, 150);
+    if (!this.publicWs) {
+      this.connectPublicStream();
+    }
+
+    const initialStreams = Array.from(this.subscribedMarketStreams).slice(0, 150);
     const url =
       initialStreams.length > 0
-        ? `${this.wsBaseUrl}/stream?streams=${initialStreams.join('/')}`
-        : `${this.wsBaseUrl}/stream`;
+        ? `${this.wsBaseUrl}/market/stream?streams=${initialStreams.join('/')}`
+        : `${this.wsBaseUrl}/market/stream`;
 
     const ws = this.wsFactory(url);
     this.marketWs = ws;
@@ -190,15 +302,20 @@ export class BinanceWebSocketManager {
       this.marketConnected = true;
       this.marketReconnectAttempts = 0;
       this.marketLastMsgAt = Date.now();
-      this.handlers.onMarketStreamStateChange?.(true, isReconnect);
-      logEvent('INFO', 'binance_ws', isReconnect ? 'Market WebSocket stream reconnected' : 'Market WebSocket stream connected', {
-        streams: this.subscribedStreams.size,
-        isReconnect,
-      });
+      this.handlers.onMarketStreamStateChange?.(this.isMarketConnected(), isReconnect);
+      logEvent(
+        'INFO',
+        'binance_ws',
+        isReconnect ? 'Market WebSocket stream reconnected (/market)' : 'Market WebSocket stream connected (/market)',
+        {
+          streams: this.subscribedMarketStreams.size,
+          isReconnect,
+        }
+      );
 
-      const remaining = Array.from(this.subscribedStreams).slice(150);
+      const remaining = Array.from(this.subscribedMarketStreams).slice(150);
       if (remaining.length > 0) {
-        this.sendMarketControl('SUBSCRIBE', remaining);
+        this.sendControl(ws, 'SUBSCRIBE', remaining);
       }
     });
 
@@ -220,7 +337,7 @@ export class BinanceWebSocketManager {
       this.handlers.onMarketStreamStateChange?.(false, false);
       if (!this.shuttingDown) {
         const delay = Math.min(30_000, this.reconnectBaseDelayMs * Math.pow(2, this.marketReconnectAttempts++));
-        logEvent('WARN', 'binance_ws', `Market WS disconnected; reconnecting in ${delay}ms`);
+        logEvent('WARN', 'binance_ws', `Market WS (/market) disconnected; reconnecting in ${delay}ms`);
         this.marketReconnectTimer = setTimeout(() => {
           this.marketReconnectTimer = null;
           this.connectMarketStream();
@@ -229,7 +346,7 @@ export class BinanceWebSocketManager {
     });
 
     ws.on('error', (err) => {
-      logEvent('ERROR', 'binance_ws', 'Market WS error', { error: err.message });
+      logEvent('ERROR', 'binance_ws', 'Market WS (/market) error', { error: err.message });
     });
   }
 
@@ -322,7 +439,8 @@ export class BinanceWebSocketManager {
     }
     try {
       this.listenKey = await this.restClient.createListenKey();
-      const ws = this.wsFactory(`${this.wsBaseUrl}/ws/${this.listenKey}`);
+      // Binance USDS-M Futures User Data Stream now requires the /private/ws route
+      const ws = this.wsFactory(`${this.wsBaseUrl}/private/ws/${this.listenKey}`);
       this.userWs = ws;
 
       ws.on('open', () => {
@@ -330,7 +448,7 @@ export class BinanceWebSocketManager {
         this.userReconnectAttempts = 0;
         this.userLastMsgAt = Date.now();
         this.handlers.onUserStreamStateChange?.(true);
-        logEvent('INFO', 'binance_user_ws', 'User Data Stream connected');
+        logEvent('INFO', 'binance_user_ws', 'User Data Stream connected (/private)');
       });
 
       ws.on('message', (raw: WebSocket.RawData) => {
@@ -379,9 +497,10 @@ export class BinanceWebSocketManager {
         try {
           await this.restClient.keepaliveListenKey();
         } catch (err) {
-          logEvent('WARN', 'binance_user_ws', 'ListenKey keepalive failed', {
+          logEvent('WARN', 'binance_user_ws', 'ListenKey keepalive failed; recreating stream', {
             error: err instanceof Error ? err.message : String(err),
           });
+          void this.connectUserDataStream();
         }
       }, 25 * 60 * 1000);
     } catch (err) {
@@ -445,9 +564,11 @@ export class BinanceWebSocketManager {
     this.shuttingDown = true;
     if (this.watchdogTimer) clearInterval(this.watchdogTimer);
     if (this.listenKeyTimer) clearInterval(this.listenKeyTimer);
+    if (this.publicReconnectTimer) clearTimeout(this.publicReconnectTimer);
     if (this.marketReconnectTimer) clearTimeout(this.marketReconnectTimer);
     if (this.userReconnectTimer) clearTimeout(this.userReconnectTimer);
 
+    this.publicWs?.close();
     this.marketWs?.close();
     this.userWs?.close();
 

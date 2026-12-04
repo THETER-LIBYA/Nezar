@@ -111,11 +111,14 @@ function evaluateMomentumHarvest(
   const actualRisk = Math.abs(entryPrice - stopPrice);
   if (actualRisk <= 0) return null;
 
+  const minTargetR = Math.max(1.5, settings.minNetRr);
   const targetLevel = findNextTargetLevel(liquidityMap.levels, entryPrice, direction);
   const tp1Price = direction === 'LONG' ? entryPrice + actualRisk * 0.8 : entryPrice - actualRisk * 0.8;
-  const defaultTp2 = direction === 'LONG' ? entryPrice + actualRisk * 1.8 : entryPrice - actualRisk * 1.8;
+  const defaultTp2R = Math.max(1.8, minTargetR);
+  const defaultTp2 =
+    direction === 'LONG' ? entryPrice + actualRisk * defaultTp2R : entryPrice - actualRisk * defaultTp2R;
   const tp2Price =
-    targetLevel && Math.abs(targetLevel.price - entryPrice) >= actualRisk * 1.4
+    targetLevel && Math.abs(targetLevel.price - entryPrice) >= actualRisk * minTargetR
       ? targetLevel.price
       : defaultTp2;
 
@@ -216,12 +219,14 @@ function evaluateLiquidityReversal(
         const risk = Math.abs(stopPrice - entryPrice);
         if (risk <= 0) continue;
 
+        const minTargetR = Math.max(1.5, settings.minNetRr);
         const targetLevel = findNextTargetLevel(liquidityMap.levels, entryPrice, 'SHORT');
         const tp1Price = entryPrice - risk * 0.75;
+        const defaultTp2 = entryPrice - risk * Math.max(2.0, minTargetR);
         const tp2Price =
-          targetLevel && entryPrice - targetLevel.price >= risk * 1.5
+          targetLevel && entryPrice - targetLevel.price >= risk * minTargetR
             ? targetLevel.price
-            : entryPrice - risk * 2.0;
+            : defaultTp2;
 
         if (Math.abs(tp2Price - entryPrice) / risk < settings.minNetRr) continue;
 
@@ -307,12 +312,14 @@ function evaluateLiquidityReversal(
         const risk = Math.abs(entryPrice - stopPrice);
         if (risk <= 0) continue;
 
+        const minTargetR = Math.max(1.5, settings.minNetRr);
         const targetLevel = findNextTargetLevel(liquidityMap.levels, entryPrice, 'LONG');
         const tp1Price = entryPrice + risk * 0.75;
+        const defaultTp2 = entryPrice + risk * Math.max(2.0, minTargetR);
         const tp2Price =
-          targetLevel && targetLevel.price - entryPrice >= risk * 1.5
+          targetLevel && targetLevel.price - entryPrice >= risk * minTargetR
             ? targetLevel.price
-            : entryPrice + risk * 2.0;
+            : defaultTp2;
 
         if (Math.abs(tp2Price - entryPrice) / risk < settings.minNetRr) continue;
 
