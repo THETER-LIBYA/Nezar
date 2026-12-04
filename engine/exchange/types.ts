@@ -41,6 +41,7 @@ export interface ExchangePlaceOrderParams {
   marginType?: 'ISOLATED' | 'CROSSED';
   leverage?: number;
   direction?: 'LONG' | 'SHORT';
+  positionSide?: 'BOTH' | 'LONG' | 'SHORT';
   contractSize?: number;
 }
 
@@ -150,7 +151,13 @@ export interface ExchangeRestClient {
   getOpenOrders(symbol?: string): Promise<ExchangeOpenOrder[]>;
   getUserTrades(symbol: string, limit?: number, startTime?: number): Promise<ExchangeUserTrade[]>;
   setMarginType(symbol: string, marginType: 'ISOLATED' | 'CROSSED'): Promise<void>;
-  setLeverage(symbol: string, leverage: number, symbolSpec?: ContractSpec): Promise<{ leverage: number; maxNotionalValue: string }>;
+  setLeverage(
+    symbol: string,
+    leverage: number,
+    symbolSpec?: ContractSpec,
+    direction?: 'LONG' | 'SHORT',
+    marginType?: 'ISOLATED' | 'CROSSED'
+  ): Promise<{ leverage: number; maxNotionalValue: string }>;
   placeOrder(params: ExchangePlaceOrderParams): Promise<ExchangePlacedOrderResult>;
   queryOrderByClientId(symbol: string, origClientOrderId: string): Promise<ExchangePlacedOrderResult>;
   cancelOrder(symbol: string, origClientOrderId: string): Promise<void>;

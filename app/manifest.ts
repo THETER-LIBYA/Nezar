@@ -5,7 +5,7 @@ export default function manifest(): MetadataRoute.Manifest {
     id: '/',
     name: 'NIZAR QUANT SCALPER',
     short_name: 'NizarQuant',
-    description: 'محرك التداول الكمي الذكي لعقود Binance USD-M Futures وتحليل السيولة والتعلم الآلي.',
+    description: 'محرك التداول الكمي الذكي متعدد المنصات لعقود Binance USD-M Futures وMEXC Futures.',
     start_url: '/',
     scope: '/',
     display: 'standalone',

@@ -6,12 +6,15 @@ import {
   Download,
   FileText,
   Home,
+  Lock,
+  LogOut,
   Menu,
   Pause,
   Play,
   RefreshCw,
   Settings,
   ShieldAlert,
+  ShieldCheck,
   TrendingUp,
   WifiOff,
   X,
@@ -106,6 +109,16 @@ export function TradingApp() {
   const [controlBusy, setControlBusy] = useState(false);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
 
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const sessionTokenRef = React.useRef<string | null>(null);
+  const [authLocked, setAuthLocked] = useState(false);
+  const [authEnforced, setAuthEnforced] = useState(false);
+  const [requiresSetup, setRequiresSetup] = useState(false);
+  const [passcodeInput, setPasscodeInput] = useState('');
+  const [passcodeConfirm, setPasscodeConfirm] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
   const isOnline = useOnlineStatus();
   const { isInstallable, isInstalled, install } = usePWAInstall();
 
@@ -113,9 +126,38 @@ export function TradingApp() {
   const isMexc = selectedExchange === 'mexc';
   const exchangeLabel = isMexc ? 'MEXC' : 'Binance';
 
+  const buildApiHeaders = useCallback((withJson = false): Record<string, string> => {
+    const token = sessionTokenRef.current;
+    return {
+      ...(withJson ? { 'Content-Type': 'application/json' } : {}),
+      'X-Requested-With': 'XMLHttpRequest',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    };
+  }, []);
+
+  const handleAuthRequired = useCallback((setupFlag?: boolean, errMsg?: string) => {
+    sessionTokenRef.current = null;
+    setSessionToken(null);
+    setAuthEnforced(true);
+    setAuthLocked(true);
+    if (setupFlag !== undefined) setRequiresSetup(setupFlag);
+    if (errMsg) setAuthError(errMsg);
+  }, []);
+
   const fetchDashboard = useCallback(async (targetExchange: ExchangeId = selectedExchange) => {
     try {
-      const resp = await fetch(`/api/dashboard?exchange=${targetExchange}`, { cache: 'no-store' });
+      const resp = await fetch(`/api/dashboard?exchange=${targetExchange}`, {
+        cache: 'no-store',
+        headers: buildApiHeaders(false),
+      });
+      if (resp.status === 401) {
+        const errJson = (await resp.json().catch(() => ({}))) as {
+          requiresSetup?: boolean;
+          error?: string;
+        };
+        handleAuthRequired(errJson.requiresSetup, errJson.error);
+        return;
+      }
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
@@ -124,15 +166,32 @@ export function TradingApp() {
         ...prev,
         [targetExchange]: json,
       }));
+      setAuthLocked(false);
       setFetchError(null);
     } catch (err) {
       setFetchError(err instanceof Error ? err.message : 'تعذر تحديث بيانات المحرك');
     } finally {
       setLoading(false);
     }
-  }, [selectedExchange]);
+  }, [buildApiHeaders, handleAuthRequired, selectedExchange]);
 
   useEffect(() => {
+    void fetch('/api/auth/session', { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((s: { authEnforced?: boolean; authenticated?: boolean; requiresSetup?: boolean }) => {
+        if (s.authEnforced) {
+          setAuthEnforced(true);
+          if (!s.authenticated && !sessionTokenRef.current) {
+            setRequiresSetup(Boolean(s.requiresSetup));
+            setAuthLocked(true);
+          }
+        }
+      })
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    if (authLocked) return;
     const initial = setTimeout(() => {
       void fetchDashboard(selectedExchange);
     }, 0);
@@ -143,13 +202,77 @@ export function TradingApp() {
       clearTimeout(initial);
       clearInterval(timer);
     };
-  }, [fetchDashboard, selectedExchange]);
+  }, [authLocked, fetchDashboard, selectedExchange]);
 
   useEffect(() => {
     if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
       navigator.serviceWorker.register('/sw.js').catch(() => undefined);
     }
   }, []);
+
+  const handleSessionSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    if (requiresSetup && passcodeInput !== passcodeConfirm) {
+      setAuthError('كلمتا المرور غير متطابقتين.');
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      const resp = await fetch('/api/auth/session', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({
+          action: requiresSetup ? 'CLAIM' : 'LOGIN',
+          passcode: passcodeInput,
+        }),
+      });
+      const json = (await resp.json()) as {
+        ok: boolean;
+        sessionToken?: string;
+        requiresSetup?: boolean;
+        error?: string;
+      };
+      if (!resp.ok || !json.ok || !json.sessionToken) {
+        setAuthError(json.error ?? 'فشل التحقق من رمز المشغل.');
+        if (json.requiresSetup !== undefined) setRequiresSetup(json.requiresSetup);
+        return;
+      }
+      sessionTokenRef.current = json.sessionToken;
+      setSessionToken(json.sessionToken);
+      setAuthLocked(false);
+      setAuthEnforced(true);
+      setRequiresSetup(false);
+      setPasscodeInput('');
+      setPasscodeConfirm('');
+      setAuthError(null);
+      setLoading(true);
+      await fetchDashboard(selectedExchange);
+    } catch {
+      setAuthError('تعذر الاتصال بخادم المصادقة.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleLogoutSession = async () => {
+    try {
+      await fetch('/api/auth/session', {
+        method: 'DELETE',
+        headers: buildApiHeaders(false),
+      });
+    } catch {
+      // ignore network failure on local lock
+    }
+    sessionTokenRef.current = null;
+    setSessionToken(null);
+    setDrawerOpen(false);
+    setAuthLocked(true);
+    setAuthError('تم قفل الجلسة بأمان.');
+  };
 
   const handleSwitchExchange = (next: ExchangeId) => {
     if (next === selectedExchange) return;
@@ -172,10 +295,19 @@ export function TradingApp() {
     try {
       const resp = await fetch('/api/engine/control', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildApiHeaders(true),
         body: JSON.stringify({ exchange: selectedExchange, action }),
       });
-      const json = (await resp.json()) as { ok: boolean; error?: string; warning?: string };
+      const json = (await resp.json()) as {
+        ok: boolean;
+        requiresSetup?: boolean;
+        error?: string;
+        warning?: string;
+      };
+      if (resp.status === 401) {
+        handleAuthRequired(json.requiresSetup, json.error);
+        return;
+      }
       if (!json.ok) {
         setActionFeedback(json.error ?? `تعذر تغيير حالة محرك ${exchangeLabel}`);
       } else if (json.warning) {
@@ -201,10 +333,14 @@ export function TradingApp() {
   const handleClosePosition = async (symbol: string) => {
     const resp = await fetch('/api/engine/control', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildApiHeaders(true),
       body: JSON.stringify({ exchange: selectedExchange, action: 'CLOSE_POSITION', symbol }),
     });
-    const json = (await resp.json()) as { ok: boolean; error?: string };
+    const json = (await resp.json()) as { ok: boolean; requiresSetup?: boolean; error?: string };
+    if (resp.status === 401) {
+      handleAuthRequired(json.requiresSetup, json.error);
+      return;
+    }
     if (!json.ok) {
       setActionFeedback(json.error ?? 'فشل إغلاق الصفقة');
     }
@@ -237,6 +373,83 @@ export function TradingApp() {
 
   const activeNavColor = isMexc ? 'text-sky-400' : 'text-emerald-400';
   const activeNavBarColor = isMexc ? 'bg-sky-400' : 'bg-emerald-400';
+
+  if (authLocked) {
+    return (
+      <div className="min-h-screen bg-[#03080b] text-slate-50 flex items-center justify-center p-4">
+        <BullBackdropSvg exchangeId={selectedExchange} />
+        <form
+          onSubmit={(e) => void handleSessionSubmit(e)}
+          className="relative z-10 w-full max-w-sm glass-card-cyan rounded-2xl p-6 space-y-4 border border-cyan-500/30 shadow-2xl"
+        >
+          <div className="flex items-center gap-3">
+            <div className="w-11 h-11 rounded-xl bg-emerald-500/15 border border-emerald-400/35 flex items-center justify-center text-emerald-300 shrink-0">
+              {requiresSetup ? <ShieldCheck className="w-6 h-6" /> : <Lock className="w-6 h-6" />}
+            </div>
+            <div>
+              <h1 className="text-base font-extrabold text-white">NIZAR QUANT SCALPER</h1>
+              <p className="text-xs text-slate-400">
+                {requiresSetup
+                  ? 'إعداد رمز المشغل لأول مرة'
+                  : 'بوابة المشغل الآمنة — Binance & MEXC'}
+              </p>
+            </div>
+          </div>
+
+          <p className="text-xs text-slate-300 leading-relaxed">
+            {requiresSetup
+              ? 'قم بتعيين كلمة مرور خاصة بالمشغل (8 أحرف فأكثر) لحماية مفاتيح API وأوامر التداول الحقيقي.'
+              : 'أدخل رمز الدخول للوصول إلى لوحة التحكم وإدارة محركات التداول.'}
+          </p>
+
+          <div className="space-y-2.5">
+            <input
+              type="password"
+              value={passcodeInput}
+              onChange={(e) => setPasscodeInput(e.target.value)}
+              placeholder={requiresSetup ? 'كلمة مرور المشغل الجديدة (8+ أحرف)' : 'رمز الدخول (Passcode)'}
+              dir="ltr"
+              autoComplete="current-password"
+              required
+              minLength={requiresSetup ? 8 : 1}
+              className="w-full rounded-xl bg-slate-950/85 border border-slate-700 px-3.5 py-2.5 text-sm text-white font-mono focus:outline-none focus:border-emerald-400"
+            />
+            {requiresSetup && (
+              <input
+                type="password"
+                value={passcodeConfirm}
+                onChange={(e) => setPasscodeConfirm(e.target.value)}
+                placeholder="تأكيد كلمة مرور المشغل"
+                dir="ltr"
+                autoComplete="new-password"
+                required
+                minLength={8}
+                className="w-full rounded-xl bg-slate-950/85 border border-slate-700 px-3.5 py-2.5 text-sm text-white font-mono focus:outline-none focus:border-emerald-400"
+              />
+            )}
+          </div>
+
+          {authError && (
+            <div className="rounded-xl bg-rose-950/60 border border-rose-500/40 p-2.5 text-xs text-rose-200">
+              {authError}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            disabled={authBusy}
+            className="w-full rounded-xl bg-gradient-to-r from-emerald-400 to-cyan-500 py-3 text-xs font-extrabold text-slate-950 hover:opacity-95 disabled:opacity-50 min-h-[44px]"
+          >
+            {authBusy
+              ? 'جاري التحقق...'
+              : requiresSetup
+                ? 'حفظ رمز الحماية والدخول'
+                : 'فتح لوحة التحكم'}
+          </button>
+        </form>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -388,6 +601,8 @@ export function TradingApp() {
           <StatsMlView
             exchangeId={selectedExchange}
             data={data}
+            sessionToken={sessionToken}
+            onAuthRequired={handleAuthRequired}
             onRefresh={() => fetchDashboard(selectedExchange)}
           />
         )}
@@ -404,6 +619,8 @@ export function TradingApp() {
           <SettingsView
             exchangeId={selectedExchange}
             data={data}
+            sessionToken={sessionToken}
+            onAuthRequired={handleAuthRequired}
             onRefresh={() => fetchDashboard(selectedExchange)}
             onEmergencyStop={() => handleEngineControl('EMERGENCY_STOP')}
           />
@@ -639,16 +856,28 @@ export function TradingApp() {
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                setDrawerOpen(false);
-                setActiveTab('settings');
-              }}
-              className="w-full rounded-xl border border-slate-700 py-2.5 text-xs text-slate-300 hover:bg-slate-800 min-h-[44px]"
-            >
-              إدارة المفاتيح والإعدادات
-            </button>
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setDrawerOpen(false);
+                  setActiveTab('settings');
+                }}
+                className="w-full rounded-xl border border-slate-700 py-2.5 text-xs text-slate-300 hover:bg-slate-800 min-h-[44px]"
+              >
+                إدارة المفاتيح والإعدادات
+              </button>
+              {authEnforced && (
+                <button
+                  type="button"
+                  onClick={() => void handleLogoutSession()}
+                  className="w-full flex items-center justify-center gap-2 rounded-xl border border-rose-500/35 bg-rose-950/30 py-2.5 text-xs text-rose-200 hover:bg-rose-950/50 min-h-[44px]"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>قفل الجلسة</span>
+                </button>
+              )}
+            </div>
           </div>
           <div className="flex-1" onClick={() => setDrawerOpen(false)} />
         </div>

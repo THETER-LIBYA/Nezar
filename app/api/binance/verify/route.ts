@@ -4,6 +4,7 @@ import { encryptSecret, isEncryptionConfigured, maskApiKey } from '@/lib/crypto/
 import { getSupabaseServiceClient } from '@/lib/supabase/server';
 import { BinanceFuturesRestClient } from '@/engine/binance/rest-client';
 import { normalizeEngineSecret, normalizeEngineUrl } from '@/lib/server/engine-auth';
+import { requireOperatorAuth } from '@/lib/server/operator-auth';
 
 const VerifySchema = z.object({
   apiKey: z.string().min(10).max(128),
@@ -12,6 +13,9 @@ const VerifySchema = z.object({
 });
 
 export async function POST(req: NextRequest) {
+  const auth = await requireOperatorAuth(req);
+  if (!auth.ok) return auth.response;
+
   try {
     const body = await req.json();
     const parsed = VerifySchema.safeParse(body);

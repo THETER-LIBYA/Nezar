@@ -17,6 +17,8 @@ import type { DashboardData, DashboardSettings, ExchangeId } from './types';
 interface SettingsViewProps {
   exchangeId: ExchangeId;
   data: DashboardData;
+  sessionToken?: string | null;
+  onAuthRequired?: (requiresSetup?: boolean, error?: string) => void;
   onRefresh: () => Promise<void>;
   onEmergencyStop: () => Promise<void>;
 }
@@ -32,7 +34,14 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array {
   return outputArray;
 }
 
-export function SettingsView({ exchangeId, data, onRefresh, onEmergencyStop }: SettingsViewProps) {
+export function SettingsView({
+  exchangeId,
+  data,
+  sessionToken,
+  onAuthRequired,
+  onRefresh,
+  onEmergencyStop,
+}: SettingsViewProps) {
   const exchangeLabel = exchangeId === 'mexc' ? 'MEXC' : 'Binance';
 
   // Binance API form state
@@ -48,6 +57,7 @@ export function SettingsView({ exchangeId, data, onRefresh, onEmergencyStop }: S
   const [mexcMsg, setMexcMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [form, setForm] = useState<DashboardSettings>(data.settings);
+  const [isDirty, setIsDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
 
@@ -56,15 +66,29 @@ export function SettingsView({ exchangeId, data, onRefresh, onEmergencyStop }: S
   const [showIosHelp, setShowIosHelp] = useState(false);
 
   const [prevExchange, setPrevExchange] = useState(exchangeId);
-  const [prevSettingsRef, setPrevSettingsRef] = useState(data.settings);
-  if (prevExchange !== exchangeId || prevSettingsRef !== data.settings) {
+  const serializedSettings = JSON.stringify(data.settings);
+  const [prevSerializedSettings, setPrevSerializedSettings] = useState(serializedSettings);
+  if (prevExchange !== exchangeId) {
     setPrevExchange(exchangeId);
-    setPrevSettingsRef(data.settings);
+    setPrevSerializedSettings(serializedSettings);
     setForm(data.settings);
-    if (prevExchange !== exchangeId) {
-      setSaveMsg(null);
-    }
+    setIsDirty(false);
+    setSaveMsg(null);
+  } else if (!isDirty && serializedSettings !== prevSerializedSettings) {
+    setPrevSerializedSettings(serializedSettings);
+    setForm(data.settings);
   }
+
+  const updateForm = (patch: Partial<DashboardSettings>) => {
+    setIsDirty(true);
+    setForm((prev) => ({ ...prev, ...patch }));
+  };
+
+  const buildHeaders = (): Record<string, string> => ({
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'XMLHttpRequest',
+    ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+  });
 
   const handleVerifyExchange = async (targetExchange: ExchangeId, e: React.FormEvent) => {
     e.preventDefault();
@@ -79,11 +103,13 @@ export function SettingsView({ exchangeId, data, onRefresh, onEmergencyStop }: S
     try {
       const resp = await fetch('/api/exchanges/verify', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildHeaders(),
         body: JSON.stringify({ exchange: targetExchange, apiKey, apiSecret, saveEncrypted: true }),
       });
       const json = (await resp.json()) as {
         ok: boolean;
+        authRequired?: boolean;
+        requiresSetup?: boolean;
         error?: string;
         savedToSupabase?: boolean;
         saveError?: string;
@@ -95,6 +121,10 @@ export function SettingsView({ exchangeId, data, onRefresh, onEmergencyStop }: S
           capabilities?: { executionSupported?: boolean; diagnosticNote?: string };
         };
       };
+      if (resp.status === 401) {
+        onAuthRequired?.(json.requiresSetup, json.error);
+        return;
+      }
       if (!json.ok) {
         setMsg({ ok: false, text: json.error ?? `فشل التحقق من مفاتيح ${targetExchange.toUpperCase()}.` });
       } else {
@@ -138,13 +168,24 @@ export function SettingsView({ exchangeId, data, onRefresh, onEmergencyStop }: S
     try {
       const resp = await fetch('/api/settings', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildHeaders(),
         body: JSON.stringify({ exchange: exchangeId, ...form }),
       });
-      const json = (await resp.json()) as { ok: boolean; error?: string };
+      const json = (await resp.json()) as {
+        ok: boolean;
+        authRequired?: boolean;
+        requiresSetup?: boolean;
+        error?: string;
+      };
+      if (resp.status === 401) {
+        onAuthRequired?.(json.requiresSetup, json.error);
+        return;
+      }
       if (!json.ok) {
         setSaveMsg(`تعذر الحفظ: ${json.error}`);
       } else {
+        setIsDirty(false);
+        setPrevSerializedSettings(JSON.stringify(form));
         setSaveMsg(`تم حفظ إعدادات المخاطر والاستراتيجية لمنصة ${exchangeLabel} بنجاح.`);
         await onRefresh();
       }
@@ -181,7 +222,7 @@ export function SettingsView({ exchangeId, data, onRefresh, onEmergencyStop }: S
       const subJson = sub.toJSON();
       const resp = await fetch('/api/push', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildHeaders(),
         body: JSON.stringify({
           action: 'SUBSCRIBE',
           subscription: {
@@ -190,7 +231,16 @@ export function SettingsView({ exchangeId, data, onRefresh, onEmergencyStop }: S
           },
         }),
       });
-      const resJson = (await resp.json()) as { ok: boolean; error?: string };
+      const resJson = (await resp.json()) as {
+        ok: boolean;
+        authRequired?: boolean;
+        requiresSetup?: boolean;
+        error?: string;
+      };
+      if (resp.status === 401) {
+        onAuthRequired?.(resJson.requiresSetup, resJson.error);
+        return;
+      }
       setPushStatus(
         resJson.ok ? 'تم تفعيل إشعارات Web Push الحقيقية بنجاح.' : `خطأ: ${resJson.error}`
       );
@@ -202,10 +252,20 @@ export function SettingsView({ exchangeId, data, onRefresh, onEmergencyStop }: S
   const handleTestPush = async () => {
     const resp = await fetch('/api/push', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildHeaders(),
       body: JSON.stringify({ action: 'TEST' }),
     });
-    const json = (await resp.json()) as { ok: boolean; pushSentCount?: number; error?: string };
+    const json = (await resp.json()) as {
+      ok: boolean;
+      pushSentCount?: number;
+      authRequired?: boolean;
+      requiresSetup?: boolean;
+      error?: string;
+    };
+    if (resp.status === 401) {
+      onAuthRequired?.(json.requiresSetup, json.error);
+      return;
+    }
     setPushStatus(
       json.ok
         ? `تم إرسال إشعار اختبار فعلي (${json.pushSentCount ?? 0} جهاز).`
@@ -371,7 +431,7 @@ export function SettingsView({ exchangeId, data, onRefresh, onEmergencyStop }: S
               min="0.1"
               max="5"
               value={form.maxRiskPerTradePct}
-              onChange={(e) => setForm({ ...form, maxRiskPerTradePct: Number(e.target.value) })}
+              onChange={(e) => updateForm({ maxRiskPerTradePct: Number(e.target.value) })}
               className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-white font-mono"
             />
           </label>
@@ -383,7 +443,7 @@ export function SettingsView({ exchangeId, data, onRefresh, onEmergencyStop }: S
               min="0.5"
               max="25"
               value={form.maxDailyLossPct}
-              onChange={(e) => setForm({ ...form, maxDailyLossPct: Number(e.target.value) })}
+              onChange={(e) => updateForm({ maxDailyLossPct: Number(e.target.value) })}
               className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-white font-mono"
             />
           </label>
@@ -394,7 +454,7 @@ export function SettingsView({ exchangeId, data, onRefresh, onEmergencyStop }: S
               min="1"
               max="125"
               value={form.maxLeveragePolicy}
-              onChange={(e) => setForm({ ...form, maxLeveragePolicy: Number(e.target.value) })}
+              onChange={(e) => updateForm({ maxLeveragePolicy: Number(e.target.value) })}
               className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-white font-mono"
             />
           </label>
@@ -405,7 +465,7 @@ export function SettingsView({ exchangeId, data, onRefresh, onEmergencyStop }: S
               min="1"
               max="10"
               value={form.maxOpenPositions}
-              onChange={(e) => setForm({ ...form, maxOpenPositions: Number(e.target.value) })}
+              onChange={(e) => updateForm({ maxOpenPositions: Number(e.target.value) })}
               className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-white font-mono"
             />
           </label>
@@ -417,7 +477,7 @@ export function SettingsView({ exchangeId, data, onRefresh, onEmergencyStop }: S
               min="0.45"
               max="0.95"
               value={form.minMlProbability}
-              onChange={(e) => setForm({ ...form, minMlProbability: Number(e.target.value) })}
+              onChange={(e) => updateForm({ minMlProbability: Number(e.target.value) })}
               className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-white font-mono"
             />
           </label>
@@ -429,7 +489,7 @@ export function SettingsView({ exchangeId, data, onRefresh, onEmergencyStop }: S
               min="1.0"
               max="5.0"
               value={form.minNetRr}
-              onChange={(e) => setForm({ ...form, minNetRr: Number(e.target.value) })}
+              onChange={(e) => updateForm({ minNetRr: Number(e.target.value) })}
               className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-white font-mono"
             />
           </label>
@@ -441,7 +501,7 @@ export function SettingsView({ exchangeId, data, onRefresh, onEmergencyStop }: S
             <input
               type="checkbox"
               checked={form.enableLiquidityReversal}
-              onChange={(e) => setForm({ ...form, enableLiquidityReversal: e.target.checked })}
+              onChange={(e) => updateForm({ enableLiquidityReversal: e.target.checked })}
               className="h-4 w-4 accent-emerald-500"
             />
           </label>
@@ -450,7 +510,7 @@ export function SettingsView({ exchangeId, data, onRefresh, onEmergencyStop }: S
             <input
               type="checkbox"
               checked={form.enableMomentumHarvest}
-              onChange={(e) => setForm({ ...form, enableMomentumHarvest: e.target.checked })}
+              onChange={(e) => updateForm({ enableMomentumHarvest: e.target.checked })}
               className="h-4 w-4 accent-emerald-500"
             />
           </label>
@@ -459,7 +519,7 @@ export function SettingsView({ exchangeId, data, onRefresh, onEmergencyStop }: S
             <input
               type="checkbox"
               checked={form.preferLowNominalPrice}
-              onChange={(e) => setForm({ ...form, preferLowNominalPrice: e.target.checked })}
+              onChange={(e) => updateForm({ preferLowNominalPrice: e.target.checked })}
               className="h-4 w-4 accent-emerald-500"
             />
           </label>

@@ -8,10 +8,12 @@ import type { DashboardData, ExchangeId } from './types';
 interface StatsMlViewProps {
   exchangeId: ExchangeId;
   data: DashboardData;
+  sessionToken?: string | null;
+  onAuthRequired?: (requiresSetup?: boolean, error?: string) => void;
   onRefresh: () => Promise<void>;
 }
 
-export function StatsMlView({ exchangeId, data, onRefresh }: StatsMlViewProps) {
+export function StatsMlView({ exchangeId, data, sessionToken, onAuthRequired, onRefresh }: StatsMlViewProps) {
   const [training, setTraining] = useState(false);
   const [backtesting, setBacktesting] = useState(false);
   const [trainResult, setTrainResult] = useState<string | null>(null);
@@ -32,6 +34,12 @@ export function StatsMlView({ exchangeId, data, onRefresh }: StatsMlViewProps) {
 
   const exchangeLabel = exchangeId === 'mexc' ? 'MEXC' : 'Binance';
   const defaultSymbols = exchangeId === 'mexc' ? ['BTC_USDT', 'ETH_USDT'] : ['BTCUSDT', 'ETHUSDT'];
+
+  const buildHeaders = (): Record<string, string> => ({
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'XMLHttpRequest',
+    ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+  });
 
   const trades = React.useMemo(() => data.tradeHistory ?? [], [data.tradeHistory]);
   const wins = trades.filter((t) => t.outcome === 'WIN');
@@ -62,7 +70,7 @@ export function StatsMlView({ exchangeId, data, onRefresh }: StatsMlViewProps) {
     try {
       const resp = await fetch('/api/ml', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildHeaders(),
         body: JSON.stringify({
           exchange: exchangeId,
           action: 'TRAIN_WALK_FORWARD',
@@ -71,11 +79,17 @@ export function StatsMlView({ exchangeId, data, onRefresh }: StatsMlViewProps) {
       });
       const json = (await resp.json()) as {
         ok: boolean;
+        authRequired?: boolean;
+        requiresSetup?: boolean;
         version?: string;
         decisionReason?: string;
         error?: string;
         oosMetrics?: { rocAuc: number; brierScore: number; oosProfitFactor: number };
       };
+      if (resp.status === 401) {
+        onAuthRequired?.(json.requiresSetup, json.error);
+        return;
+      }
       if (!json.ok) {
         setTrainResult(`فشل التدريب (${exchangeLabel}): ${json.error}`);
       } else {
@@ -98,7 +112,7 @@ export function StatsMlView({ exchangeId, data, onRefresh }: StatsMlViewProps) {
       const targetSym = data.topCandidates?.[0]?.symbol ?? defaultSymbols[0];
       const resp = await fetch('/api/ml', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildHeaders(),
         body: JSON.stringify({
           exchange: exchangeId,
           action: 'PAPER_REPLAY_BACKTEST',
@@ -108,6 +122,8 @@ export function StatsMlView({ exchangeId, data, onRefresh }: StatsMlViewProps) {
       });
       const json = (await resp.json()) as {
         ok: boolean;
+        authRequired?: boolean;
+        requiresSetup?: boolean;
         symbol?: string;
         candles1mCount?: number;
         error?: string;
@@ -127,6 +143,10 @@ export function StatsMlView({ exchangeId, data, onRefresh }: StatsMlViewProps) {
           };
         };
       };
+      if (resp.status === 401) {
+        onAuthRequired?.(json.requiresSetup, json.error);
+        return;
+      }
       if (!json.ok || !json.replayReport) {
         setTrainResult(`فشل الاختبار التاريخي (${exchangeLabel}): ${json.error ?? 'بيانات غير كافية'}`);
       } else {
@@ -156,11 +176,16 @@ export function StatsMlView({ exchangeId, data, onRefresh }: StatsMlViewProps) {
   const handleRollback = async (version: string) => {
     setRollingBack(version);
     try {
-      await fetch('/api/ml', {
+      const resp = await fetch('/api/ml', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildHeaders(),
         body: JSON.stringify({ exchange: exchangeId, action: 'ROLLBACK', targetVersion: version }),
       });
+      if (resp.status === 401) {
+        const j = (await resp.json().catch(() => ({}))) as { requiresSetup?: boolean; error?: string };
+        onAuthRequired?.(j.requiresSetup, j.error);
+        return;
+      }
       await onRefresh();
     } finally {
       setRollingBack(null);

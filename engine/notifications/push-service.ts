@@ -1,10 +1,12 @@
 import * as webpush from 'web-push';
 import { getSupabaseServiceClient } from '@/lib/supabase/server';
+import type { ExchangeId } from '../types';
 import { logEvent } from '../utils/logger';
 
 export type PushSeverity = 'INFO' | 'SUCCESS' | 'WARNING' | 'ERROR';
 
 export interface NotificationPayload {
+  exchangeId?: ExchangeId;
   eventType:
     | 'TRADE_ENTRY'
     | 'TRADE_EXIT'
@@ -23,6 +25,15 @@ export interface NotificationPayload {
 
 const recentNotifications = new Map<string, number>();
 
+function pruneRecentNotifications(now: number): void {
+  if (recentNotifications.size <= 100) return;
+  for (const [k, ts] of recentNotifications.entries()) {
+    if (now - ts >= 60_000) {
+      recentNotifications.delete(k);
+    }
+  }
+}
+
 function configureVapid(): boolean {
   const pub = process.env.VAPID_PUBLIC_KEY?.trim();
   const priv = process.env.VAPID_PRIVATE_KEY?.trim();
@@ -36,8 +47,14 @@ export async function dispatchNotification(payload: NotificationPayload): Promis
   stored: boolean;
   pushSentCount: number;
 }> {
-  const dedupeKey = payload.dedupeKey ?? `${payload.eventType}:${payload.title}`;
+  const exchangeId: ExchangeId =
+    payload.exchangeId ??
+    (payload.metadata?.exchangeId === 'mexc'
+      ? 'mexc'
+      : 'binance');
+  const dedupeKey = payload.dedupeKey ?? `${exchangeId}:${payload.eventType}:${payload.title}`;
   const now = Date.now();
+  pruneRecentNotifications(now);
   const prevAt = recentNotifications.get(dedupeKey);
   if (prevAt && now - prevAt < 30_000) {
     return { stored: false, pushSentCount: 0 };
@@ -63,6 +80,7 @@ export async function dispatchNotification(payload: NotificationPayload): Promis
           body: payload.body,
           tag: dedupeKey,
           data: {
+            exchangeId,
             eventType: payload.eventType,
             severity: payload.severity,
             ...(payload.metadata ?? {}),
@@ -99,15 +117,29 @@ export async function dispatchNotification(payload: NotificationPayload): Promis
       }
     }
 
-    const { error } = await supabase.from('notifications').insert({
+    const row = {
+      exchange_id: exchangeId,
       event_type: payload.eventType,
       severity: payload.severity,
       title: payload.title,
       body: payload.body,
       metadata: payload.metadata ?? {},
       delivered_push: pushSentCount > 0,
-    });
-    stored = !error;
+    };
+    const { error } = await supabase.from('notifications').insert(row);
+    if (error && exchangeId === 'binance') {
+      const { error: legacyErr } = await supabase.from('notifications').insert({
+        event_type: payload.eventType,
+        severity: payload.severity,
+        title: payload.title,
+        body: payload.body,
+        metadata: payload.metadata ?? {},
+        delivered_push: pushSentCount > 0,
+      });
+      stored = !legacyErr;
+    } else {
+      stored = !error;
+    }
   }
 
   return { stored, pushSentCount };

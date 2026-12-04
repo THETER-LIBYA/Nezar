@@ -6,7 +6,10 @@ import {
   buildEngineAuthDiagnosticMessage,
   normalizeEngineSecret,
   normalizeEngineUrl,
+  notifyRailwayControl,
 } from '@/lib/server/engine-auth';
+import { requireOperatorAuth } from '@/lib/server/operator-auth';
+import { floorToStep, formatByStep } from '@/engine/binance/filters';
 import { dispatchNotification } from '@/engine/notifications/push-service';
 import crypto from 'node:crypto';
 
@@ -17,6 +20,9 @@ const ControlSchema = z.object({
 });
 
 export async function POST(req: NextRequest) {
+  const auth = await requireOperatorAuth(req);
+  if (!auth.ok) return auth.response;
+
   try {
     const body = await req.json();
     const parsed = ControlSchema.safeParse(body);
@@ -55,35 +61,111 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // Handle direct position market close if requested
-    if (action === 'CLOSE_POSITION' && symbol) {
+    // Handle direct position market close (try Railway supervisor first so in-memory manager/SL/TP stay synced)
+    if (action === 'CLOSE_POSITION') {
+      const targetSymbol = symbol?.trim();
+      if (!targetSymbol) {
+        return NextResponse.json({ ok: false, exchange, error: 'رمز العقد مطلوب لإغلاق الصفقة.' }, { status: 400 });
+      }
+
+      const engineRes = await notifyRailwayControl(
+        { exchange, action: 'CLOSE_POSITION', symbol: targetSymbol },
+        8000
+      );
+      if (engineRes.forwarded) {
+        return NextResponse.json({
+          ok: true,
+          exchange,
+          exchangeId: exchange,
+          action,
+          symbol: targetSymbol,
+          engineForwarded: true,
+          ...engineRes.body,
+        });
+      }
+
       if (!client.hasCredentials()) {
         return NextResponse.json({ ok: false, exchange, error: `مفاتيح ${exchangeLabel} غير مهيأة.` }, { status: 400 });
       }
-      const positions = await client.getPositionRisk(symbol);
-      const target = positions.find((p) => p.symbol === symbol && p.quantity > 0);
+      const [positions, specs] = await Promise.all([
+        client.getPositionRisk(targetSymbol),
+        client.getExchangeInfo().catch(() => new Map()),
+      ]);
+      const target = positions.find((p) => p.symbol === targetSymbol && p.quantity > 0);
       if (!target) {
-        return NextResponse.json({ ok: false, exchange, error: `لا يوجد مركز مفتوح على ${symbol}.` }, { status: 404 });
+        return NextResponse.json({ ok: false, exchange, error: `لا يوجد مركز مفتوح على ${targetSymbol}.` }, { status: 404 });
       }
-      await client.cancelAllOpenOrders(symbol);
+      const spec = specs.get(targetSymbol);
+      const stepStr = spec?.marketStepSize ? String(spec.marketStepSize) : spec?.stepSizeStr ?? '0.001';
+      const roundedQty = floorToStep(target.quantity, stepStr);
+      const qtyToClose = roundedQty > 0 ? roundedQty : target.quantity;
+      const qtyStr = spec ? formatByStep(qtyToClose, stepStr) : String(qtyToClose);
+      const capabilities = client.getCapabilities?.();
+      const positionSide =
+        capabilities?.positionMode === 'HEDGE' ? target.direction : undefined;
+
+      await client.cancelAllOpenOrders(targetSymbol).catch(() => undefined);
       const closeSide = target.direction === 'LONG' ? 'SELL' : 'BUY';
+      const clientOrderId = `NQS_${crypto.randomBytes(6).toString('hex')}_UCLS`;
       const resp = await client.placeOrder({
-        symbol,
+        symbol: targetSymbol,
         side: closeSide,
         type: 'MARKET',
-        quantity: String(target.quantity),
-        reduceOnly: true,
+        quantity: qtyStr,
+        reduceOnly: positionSide ? undefined : true,
+        positionSide,
         direction: target.direction,
-        contractSize: target.contractSize ?? 1,
-        newClientOrderId: `NQS_${crypto.randomBytes(6).toString('hex')}_UCLS`,
+        leverage: target.leverage,
+        marginType: target.marginType === 'CROSSED' ? 'CROSSED' : 'ISOLATED',
+        contractSize: target.contractSize ?? spec?.contractSize ?? 1,
+        newClientOrderId: clientOrderId,
       });
+
+      if (supabase) {
+        const nowIso = new Date().toISOString();
+        await Promise.all([
+          supabase
+            .from('positions')
+            .update({
+              status: 'CLOSED',
+              remaining_quantity: 0,
+              closed_at: nowIso,
+            })
+            .eq('exchange_id', exchange)
+            .eq('symbol', targetSymbol)
+            .eq('status', 'OPEN'),
+          supabase.from('orders').insert({
+            exchange_id: exchange,
+            symbol: targetSymbol,
+            binance_order_id: resp.orderId,
+            exchange_order_id: String(resp.orderId),
+            client_order_id: resp.clientOrderId || clientOrderId,
+            purpose: 'EMERGENCY_CLOSE',
+            side: closeSide,
+            order_type: 'MARKET',
+            quantity: qtyToClose,
+            executed_qty: resp.executedQty,
+            avg_price: resp.avgPrice,
+            reduce_only: true,
+            status: resp.status,
+          }),
+        ]);
+      }
+
       await dispatchNotification({
+        exchangeId: exchange,
         eventType: 'TRADE_EXIT',
         severity: 'INFO',
-        title: `[${exchangeLabel}] إغلاق يدوي لصفقة ${symbol}`,
+        title: `[${exchangeLabel}] إغلاق يدوي لصفقة ${targetSymbol}`,
         body: `تم إرسال أمر الإغلاق الفوري (${resp.status}).`,
       });
-      return NextResponse.json({ ok: true, exchange, order: resp });
+      return NextResponse.json({
+        ok: true,
+        exchange,
+        exchangeId: exchange,
+        engineForwarded: false,
+        order: resp,
+      });
     }
 
     // Forward to Railway Multi-Exchange Supervisor for ONLY the target exchange
@@ -159,20 +241,65 @@ export async function POST(req: NextRequest) {
     // Fail-safe: if EMERGENCY_STOP and Railway engine didn't handle it, close open positions on that exchange directly
     let emergencyClosedCount = 0;
     if (action === 'EMERGENCY_STOP' && !engineForwarded && client.hasCredentials()) {
-      const openPos = await client.getPositionRisk();
+      const [openPos, specs] = await Promise.all([
+        client.getPositionRisk(),
+        client.getExchangeInfo().catch(() => new Map()),
+      ]);
+      const capabilities = client.getCapabilities?.();
       for (const pos of openPos) {
         if (pos.quantity <= 0) continue;
+        const spec = specs.get(pos.symbol);
+        const stepStr = spec?.marketStepSize ? String(spec.marketStepSize) : spec?.stepSizeStr ?? '0.001';
+        const roundedQty = floorToStep(pos.quantity, stepStr);
+        const qtyToClose = roundedQty > 0 ? roundedQty : pos.quantity;
+        const qtyStr = spec ? formatByStep(qtyToClose, stepStr) : String(qtyToClose);
+        const positionSide = capabilities?.positionMode === 'HEDGE' ? pos.direction : undefined;
+        const closeSide = pos.direction === 'LONG' ? 'SELL' : 'BUY';
+        const clientOrderId = `NQS_${crypto.randomBytes(6).toString('hex')}_EMRG`;
+
         await client.cancelAllOpenOrders(pos.symbol).catch(() => undefined);
-        await client.placeOrder({
+        const resp = await client.placeOrder({
           symbol: pos.symbol,
-          side: pos.direction === 'LONG' ? 'SELL' : 'BUY',
+          side: closeSide,
           type: 'MARKET',
-          quantity: String(pos.quantity),
-          reduceOnly: true,
+          quantity: qtyStr,
+          reduceOnly: positionSide ? undefined : true,
+          positionSide,
           direction: pos.direction,
-          contractSize: pos.contractSize ?? 1,
-          newClientOrderId: `NQS_${crypto.randomBytes(6).toString('hex')}_EMRG`,
+          leverage: pos.leverage,
+          marginType: pos.marginType === 'CROSSED' ? 'CROSSED' : 'ISOLATED',
+          contractSize: pos.contractSize ?? spec?.contractSize ?? 1,
+          newClientOrderId: clientOrderId,
         });
+        if (supabase) {
+          await Promise.all([
+            supabase
+              .from('positions')
+              .update({
+                status: 'CLOSED',
+                remaining_quantity: 0,
+                closed_at: new Date().toISOString(),
+              })
+              .eq('exchange_id', exchange)
+              .eq('symbol', pos.symbol)
+              .eq('status', 'OPEN'),
+            supabase.from('orders').insert({
+              exchange_id: exchange,
+              symbol: pos.symbol,
+              binance_order_id: resp.orderId,
+              exchange_order_id: String(resp.orderId),
+              client_order_id: resp.clientOrderId || clientOrderId,
+              purpose: 'EMERGENCY_CLOSE',
+              side: closeSide,
+              order_type: 'MARKET',
+              quantity: qtyToClose,
+              executed_qty: resp.executedQty,
+              avg_price: resp.avgPrice,
+              reduce_only: true,
+              status: resp.status,
+            }),
+          ]);
+        }
         emergencyClosedCount++;
       }
     }
@@ -199,6 +326,7 @@ export async function POST(req: NextRequest) {
           message: `[${exchangeLabel}] تم تفعيل الإيقاف الطارئ من لوحة التحكم (تم إغلاق ${emergencyClosedCount} صفقة مباشرة).`,
         });
         await dispatchNotification({
+          exchangeId: exchange,
           eventType: 'ENGINE_STOPPED',
           severity: 'ERROR',
           title: `[${exchangeLabel}] تفعيل الإيقاف الطارئ`,

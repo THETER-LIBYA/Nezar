@@ -174,9 +174,9 @@ export class MultiExchangeEngineSupervisor {
         req.on('end', async () => {
           if (tooLarge) return;
           try {
-            const parsed = JSON.parse(body || '{}') as { exchange?: string; action?: string };
+            const parsed = JSON.parse(body || '{}') as { exchange?: string; action?: string; symbol?: string };
             const targetId: ExchangeId = parsed.exchange === 'mexc' ? 'mexc' : 'binance';
-            const result = await this.getEngine(targetId).handleControlAction(parsed.action);
+            const result = await this.getEngine(targetId).handleControlAction(parsed.action, { symbol: parsed.symbol });
             res.statusCode = result.status;
             res.end(
               JSON.stringify({

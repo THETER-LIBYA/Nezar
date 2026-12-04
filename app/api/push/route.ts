@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSupabaseServiceClient } from '@/lib/supabase/server';
 import { dispatchNotification } from '@/engine/notifications/push-service';
+import { requireOperatorAuth } from '@/lib/server/operator-auth';
 
 const SubscribeSchema = z.object({
   action: z.enum(['SUBSCRIBE', 'UNSUBSCRIBE', 'TEST']),
@@ -17,6 +18,9 @@ const SubscribeSchema = z.object({
 });
 
 export async function POST(req: NextRequest) {
+  const auth = await requireOperatorAuth(req);
+  if (!auth.ok) return auth.response;
+
   try {
     const body = await req.json();
     const parsed = SubscribeSchema.safeParse(body);

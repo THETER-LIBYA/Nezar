@@ -1,4 +1,4 @@
-const CACHE_NAME = 'nizar-quant-shell-v1';
+const CACHE_NAME = 'nizar-quant-shell-v2';
 const SHELL_URLS = ['/', '/icon.svg', '/pwa-192x192.png'];
 
 self.addEventListener('install', (event) => {
@@ -25,7 +25,7 @@ self.addEventListener('fetch', (event) => {
   }
   if (event.request.mode === 'navigate') {
     event.respondWith(
-      fetch(event.request).catch(() => caches.match('/') || Response.error())
+      fetch(event.request).catch(() => caches.match('/').then((cached) => cached || Response.error()))
     );
   }
 });

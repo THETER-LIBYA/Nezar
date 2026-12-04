@@ -67,6 +67,7 @@ export class BinanceFuturesRestClient {
   private apiSecret: string;
   private timeOffsetMs = 0;
   private lastTimeSyncAt = 0;
+  private dualSidePosition: boolean | null = null;
   private lastCapabilities: ExchangeCapabilities | null = null;
   private cachedRestrictions: {
     data: {
@@ -107,6 +108,8 @@ export class BinanceFuturesRestClient {
     this.apiKey = apiKey.trim();
     this.apiSecret = apiSecret.trim();
     this.cachedRestrictions = null;
+    this.dualSidePosition = null;
+    this.lastCapabilities = null;
   }
 
   public getRateLimitState(): RateLimitState {
@@ -541,6 +544,24 @@ export class BinanceFuturesRestClient {
     }
   }
 
+  public async syncPositionMode(): Promise<'ONE_WAY' | 'HEDGE'> {
+    if (!this.hasCredentials()) return 'ONE_WAY';
+    try {
+      const res = await this.requestSigned<{ dualSidePosition?: boolean }>('GET', '/fapi/v1/positionSide/dual');
+      if (typeof res?.dualSidePosition === 'boolean') {
+        this.dualSidePosition = res.dualSidePosition;
+        const mode = res.dualSidePosition ? 'HEDGE' : 'ONE_WAY';
+        if (this.lastCapabilities) {
+          this.lastCapabilities = { ...this.lastCapabilities, positionMode: mode };
+        }
+        return mode;
+      }
+    } catch {
+      // Fallback safely to One-Way when endpoint unavailable
+    }
+    return this.dualSidePosition ? 'HEDGE' : 'ONE_WAY';
+  }
+
   public async verifyCredentialsAndPermissions(): Promise<{
     valid: boolean;
     canTrade: boolean;
@@ -572,7 +593,7 @@ export class BinanceFuturesRestClient {
   }> {
     try {
       await this.syncServerTime();
-      const [account, restrictions, egressIp] = await Promise.all([
+      const [account, restrictions, egressIp, positionMode] = await Promise.all([
         this.requestSigned<{
           canTrade: boolean;
           canWithdraw: boolean;
@@ -582,6 +603,7 @@ export class BinanceFuturesRestClient {
         }>('GET', '/fapi/v2/account'),
         this.getApiKeyRestrictions(),
         this.getServerEgressIp(),
+        this.syncPositionMode(),
       ]);
 
       const isTestnet = this.baseUrl.includes('testnet');
@@ -697,7 +719,7 @@ export class BinanceFuturesRestClient {
         futuresTradingVerified: canTrade,
         executionSupported: canTrade && !apiWithdrawalsEnabled,
         withdrawDisabled: !apiWithdrawalsEnabled,
-        positionMode: 'ONE_WAY',
+        positionMode,
         supportedOrderTypes: ['MARKET', 'LIMIT', 'STOP_MARKET', 'TAKE_PROFIT_MARKET'],
         supportsAttachSlTp: false,
         supportsStandaloneStopOrders: true,
@@ -1031,7 +1053,10 @@ export class BinanceFuturesRestClient {
     }
   }
 
-  public async setLeverage(symbol: string, leverage: number): Promise<{ leverage: number; maxNotionalValue: string }> {
+  public async setLeverage(
+    symbol: string,
+    leverage: number
+  ): Promise<{ leverage: number; maxNotionalValue: string }> {
     return this.requestSigned('POST', '/fapi/v1/leverage', { symbol, leverage });
   }
 
@@ -1047,6 +1072,8 @@ export class BinanceFuturesRestClient {
     closePosition?: boolean;
     workingType?: 'MARK_PRICE' | 'CONTRACT_PRICE';
     newClientOrderId: string;
+    direction?: 'LONG' | 'SHORT';
+    positionSide?: 'BOTH' | 'LONG' | 'SHORT';
   }): Promise<{
     orderId: number;
     clientOrderId: string;
@@ -1056,15 +1083,25 @@ export class BinanceFuturesRestClient {
     executedQty: string;
     avgPrice: string;
   }> {
+    const resolvedPosSide =
+      params.positionSide === 'LONG' || params.positionSide === 'SHORT'
+        ? params.positionSide
+        : this.dualSidePosition === true && params.direction
+          ? params.direction
+          : undefined;
+    const isHedgeMode = resolvedPosSide === 'LONG' || resolvedPosSide === 'SHORT';
+
     return this.requestSigned('POST', '/fapi/v1/order', {
       symbol: params.symbol,
       side: params.side,
+      positionSide: isHedgeMode ? resolvedPosSide : undefined,
       type: params.type,
-      quantity: params.quantity,
+      // Binance rejects `quantity` when `closePosition=true` and rejects `reduceOnly` in Hedge Mode or with `closePosition=true`.
+      quantity: params.closePosition ? undefined : params.quantity,
       price: params.price,
       stopPrice: params.stopPrice,
       timeInForce: params.timeInForce,
-      reduceOnly: params.reduceOnly ? 'true' : undefined,
+      reduceOnly: !isHedgeMode && !params.closePosition && params.reduceOnly ? 'true' : undefined,
       closePosition: params.closePosition ? 'true' : undefined,
       workingType: params.workingType,
       newClientOrderId: params.newClientOrderId,

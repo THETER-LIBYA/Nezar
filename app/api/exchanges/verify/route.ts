@@ -5,6 +5,7 @@ import { getSupabaseServiceClient } from '@/lib/supabase/server';
 import { BinanceFuturesRestClient } from '@/engine/binance/rest-client';
 import { MexcFuturesRestClient } from '@/engine/mexc/rest-client';
 import { normalizeEngineSecret, normalizeEngineUrl } from '@/lib/server/engine-auth';
+import { requireOperatorAuth } from '@/lib/server/operator-auth';
 import type { ExchangeRestClient } from '@/engine/exchange/types';
 
 const VerifyExchangeSchema = z.object({
@@ -15,6 +16,9 @@ const VerifyExchangeSchema = z.object({
 });
 
 export async function POST(req: NextRequest) {
+  const auth = await requireOperatorAuth(req);
+  if (!auth.ok) return auth.response;
+
   try {
     const body = await req.json();
     const parsed = VerifyExchangeSchema.safeParse(body);

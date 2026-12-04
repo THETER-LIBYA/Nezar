@@ -12,6 +12,7 @@ import { UniverseScanner } from '@/engine/scanner/universe-scanner';
 import { buildLiquidityMap } from '@/engine/strategy/liquidity-mapper';
 import { evaluateStrategies } from '@/engine/strategy/strategies';
 import { resolveCanonicalSettings } from '@/engine/config/defaults';
+import { requireOperatorAuth } from '@/lib/server/operator-auth';
 import type { ExchangeId, OrderFlowMetrics } from '@/engine/types';
 
 export const dynamic = 'force-dynamic';
@@ -31,6 +32,9 @@ async function withExchangeFallback<T = DbRow>(
 }
 
 export async function GET(req: NextRequest) {
+  const auth = await requireOperatorAuth(req);
+  if (!auth.ok) return auth.response;
+
   const exchangeId = parseExchangeId(req.nextUrl?.searchParams.get('exchange'));
   const exchangeLabel = exchangeId === 'mexc' ? 'MEXC' : 'Binance';
   const supabase = getSupabaseServiceClient();
@@ -193,7 +197,7 @@ export async function GET(req: NextRequest) {
           () => supabase.from('position_management_events').select('*').order('created_at', { ascending: false }).limit(20)
         ),
         supabase.from('paper_accounts').select('*').eq('exchange_id', exchangeId).maybeSingle(),
-        supabase.from('paper_positions').select('*').eq('exchange_id', exchangeId).order('opened_at', { ascending: false }),
+        supabase.from('paper_positions').select('*').eq('exchange_id', exchangeId).eq('status', 'OPEN').order('opened_at', { ascending: false }),
         supabase.from('paper_trades').select('*').eq('exchange_id', exchangeId).order('closed_at', { ascending: false }).limit(40),
         supabase.from('paper_accounts').select('*'),
       ])
@@ -316,7 +320,7 @@ export async function GET(req: NextRequest) {
       engineAuthError: false,
       engineApiKeyConfigured: Boolean(engineApiKey),
       ...enginePayload,
-      settings,
+      settings: settingsRes?.data ? settings : (enginePayload.settings ?? settings),
       tradeHistory: tradesRes?.data ?? [],
       recentSignals: signalsRes?.data ?? [],
       mlModels: modelRes?.data ?? [],
@@ -427,7 +431,7 @@ export async function GET(req: NextRequest) {
     const scanner = new UniverseScanner(client);
     const scanned = await scanner.scanUniverse(specs, {
       maxActiveSymbols: 8,
-      minQuoteVolume24h: exchangeId === 'mexc' ? 5_000_000 : 25_000_000,
+      minQuoteVolume24h: exchangeId === 'mexc' ? 5_000_000 : 15_000_000,
       preferLowNominalPrice: settings.preferLowNominalPrice,
     });
 

@@ -12,7 +12,7 @@ export const viewport: Viewport = {
 export const metadata: Metadata = {
   title: 'NIZAR QUANT SCALPER | محرك العقود الآجلة الكمي',
   description:
-    'نظام تداول كمي متقدم لعقود Binance USD-M Futures يعتمد على خرائط السيولة، تدفق الأوامر، والتعلم الآلي.',
+    'نظام تداول كمي متعدد المنصات لعقود Binance USD-M Futures وMEXC Futures يعتمد على خرائط السيولة، تدفق الأوامر، والتعلم الآلي.',
   appleWebApp: {
     capable: true,
     statusBarStyle: 'black-translucent',
@@ -24,13 +24,13 @@ export const metadata: Metadata = {
   },
   openGraph: {
     title: 'NIZAR QUANT SCALPER',
-    description: 'Adaptive Mathematical Futures Engine for Binance USD-M Futures.',
+    description: 'Multi-Exchange Adaptive Mathematical Engine for Binance USD-M & MEXC Futures.',
     type: 'website',
   },
   twitter: {
     card: 'summary_large_image',
     title: 'NIZAR QUANT SCALPER',
-    description: 'Adaptive Mathematical Futures Engine for Binance USD-M Futures.',
+    description: 'Multi-Exchange Adaptive Mathematical Engine for Binance USD-M & MEXC Futures.',
   },
 };
 

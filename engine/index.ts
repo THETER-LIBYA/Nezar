@@ -74,6 +74,7 @@ export class NizarQuantEngine {
   private activeSymbols: string[] = [];
   private topCandidates: ScannerCandidateSummary[] = [];
   private bestSignal: SignalCandidate | null = null;
+  private bestSignalCapturedAt = 0;
   private lastSignalRejection: {
     symbol: string;
     strategy: string;
@@ -557,6 +558,7 @@ export class NizarQuantEngine {
             failedPermission: perm.failedPermission ?? null,
           });
           await dispatchNotification({
+            exchangeId: this.exchangeId,
             eventType: 'BINANCE_ERROR',
             severity: 'ERROR',
             title: `مشكلة صلاحيات أو اتصال ${exchangeLabel}`,
@@ -722,7 +724,50 @@ export class NizarQuantEngine {
 
       this.activeSymbols = nextSymbols.slice(0, 12);
 
+      // Prune evicted symbols so order books, candle buffers, and orderflow trackers stay bounded
+      const keepSymbols = new Set<string>(this.activeSymbols);
+      for (const pos of this.orderManager.getOpenPositions()) {
+        keepSymbols.add(pos.symbol);
+      }
+      for (const pPos of this.paperTrader.getOpenPositions()) {
+        keepSymbols.add(pPos.symbol);
+      }
+
+      for (const [sym, ob] of this.orderBooks.entries()) {
+        if (!keepSymbols.has(sym)) {
+          ob.stop();
+          this.orderBooks.delete(sym);
+        }
+      }
+      for (const sym of this.candles.keys()) {
+        if (!keepSymbols.has(sym)) {
+          this.candles.delete(sym);
+          this.candleRefreshedAt.delete(sym);
+        }
+      }
+      for (const sym of this.oiChangePctBySymbol.keys()) {
+        if (!keepSymbols.has(sym)) {
+          this.oiChangePctBySymbol.delete(sym);
+        }
+      }
+      for (const sym of this.commissionSyncedSymbols) {
+        if (!keepSymbols.has(sym)) {
+          this.commissionSyncedSymbols.delete(sym);
+        }
+      }
+      for (const sym of this.latestPositionIntel.keys()) {
+        if (!keepSymbols.has(sym)) {
+          this.latestPositionIntel.delete(sym);
+        }
+      }
+      this.orderFlow.pruneSymbols(keepSymbols);
+
       const now = Date.now();
+      if (this.bestSignal && (now - this.bestSignalCapturedAt > 3 * 60_000 || !keepSymbols.has(this.bestSignal.symbol))) {
+        this.bestSignal = null;
+        this.bestSignalCapturedAt = 0;
+      }
+
       await Promise.all(
         this.activeSymbols.map(async (sym) => {
           const existingOb = this.orderBooks.get(sym);
@@ -1078,12 +1123,18 @@ export class NizarQuantEngine {
     this.lastSignalLatencyMs = Number((performance.now() - t0).toFixed(2));
     if (!signal) return;
 
+    const nowTs = Date.now();
+    if (this.bestSignal && nowTs - this.bestSignalCapturedAt > 3 * 60_000) {
+      this.bestSignal = null;
+      this.bestSignalCapturedAt = 0;
+    }
     if (
       !this.bestSignal ||
       (signal.calibratedProbability ?? signal.rawScore) >
         (this.bestSignal.calibratedProbability ?? this.bestSignal.rawScore)
     ) {
       this.bestSignal = signal;
+      this.bestSignalCapturedAt = nowTs;
     }
 
     // Autonomous Paper Trading runs continuously per exchange using real contract specs & L2 orderbooks,
@@ -1382,37 +1433,42 @@ export class NizarQuantEngine {
 
   public buildStatePayload(): Record<string, unknown> {
     const readiness = this.evaluateReadiness();
+    if (this.bestSignal && Date.now() - this.bestSignalCapturedAt > 3 * 60_000) {
+      this.bestSignal = null;
+      this.bestSignalCapturedAt = 0;
+    }
+    const activeBestSignal = this.bestSignal;
     const bestCand =
-      this.bestSignal
-        ? this.topCandidates.find((c) => c.symbol === this.bestSignal?.symbol) ?? this.topCandidates[0]
+      activeBestSignal
+        ? this.topCandidates.find((c) => c.symbol === activeBestSignal.symbol) ?? this.topCandidates[0]
         : this.topCandidates[0];
-    const bestOpportunity = this.bestSignal
+    const bestOpportunity = activeBestSignal
       ? {
-          symbol: this.bestSignal.symbol,
-          direction: this.bestSignal.direction,
-          strategy: this.bestSignal.strategy,
+          symbol: activeBestSignal.symbol,
+          direction: activeBestSignal.direction,
+          strategy: activeBestSignal.strategy,
           hasActiveSignal: true,
-          markPrice: bestCand?.markPrice ?? this.bestSignal.entryPrice,
+          markPrice: bestCand?.markPrice ?? activeBestSignal.entryPrice,
           priceChangePct24h: bestCand?.priceChangePct24h ?? 0,
           sparkline: bestCand?.sparkline ?? [],
-          calibratedProbability: this.bestSignal.calibratedProbability,
-          marketRegime: this.bestSignal.marketRegime,
+          calibratedProbability: activeBestSignal.calibratedProbability,
+          marketRegime: activeBestSignal.marketRegime,
           trend15m:
-            this.bestSignal.features.trend15mScore > 0
+            activeBestSignal.features.trend15mScore > 0
               ? 'BULLISH'
-              : this.bestSignal.features.trend15mScore < 0
+              : activeBestSignal.features.trend15mScore < 0
                 ? 'BEARISH'
                 : 'NEUTRAL',
-          spreadBps: this.bestSignal.orderflow.spreadBps,
-          orderbookImbalanceL5: this.bestSignal.orderflow.orderbookImbalanceL5,
-          vwap: this.bestSignal.liquidityContext.vwap,
-          pdh: this.bestSignal.liquidityContext.pdh,
-          pdl: this.bestSignal.liquidityContext.pdl,
-          rationale: this.bestSignal.rationale,
-          entryPrice: this.bestSignal.entryPrice,
-          stopPrice: this.bestSignal.stopPrice,
-          tp1Price: this.bestSignal.tp1Price,
-          tp2Price: this.bestSignal.tp2Price,
+          spreadBps: activeBestSignal.orderflow.spreadBps,
+          orderbookImbalanceL5: activeBestSignal.orderflow.orderbookImbalanceL5,
+          vwap: activeBestSignal.liquidityContext.vwap,
+          pdh: activeBestSignal.liquidityContext.pdh,
+          pdl: activeBestSignal.liquidityContext.pdl,
+          rationale: activeBestSignal.rationale,
+          entryPrice: activeBestSignal.entryPrice,
+          stopPrice: activeBestSignal.stopPrice,
+          tp1Price: activeBestSignal.tp1Price,
+          tp2Price: activeBestSignal.tp2Price,
         }
       : bestCand
         ? {
@@ -1467,7 +1523,7 @@ export class NizarQuantEngine {
       openPositions: this.orderManager.getOpenPositions(),
       positionIntelligence: Array.from(this.latestPositionIntel.values()),
       topCandidates: this.topCandidates,
-      bestSignal: this.bestSignal,
+      bestSignal: activeBestSignal,
       bestOpportunity,
       lastSignalRejection: this.lastSignalRejection,
       activeModelVersion: this.activeModelVersion,
@@ -1475,7 +1531,76 @@ export class NizarQuantEngine {
     };
   }
 
-  public async handleControlAction(action?: string): Promise<{ status: number; body: Record<string, unknown> }> {
+  public async handleControlAction(
+    action?: string,
+    payload?: { symbol?: string }
+  ): Promise<{ status: number; body: Record<string, unknown> }> {
+    if (action === 'RELOAD_SETTINGS') {
+      await this.loadSettingsAndCredentialsFromSupabase();
+      this.syncDerivedEngineState();
+      await this.persistHeartbeat();
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          exchangeId: this.exchangeId,
+          state: this.state,
+          settings: this.settings,
+          readiness: this.evaluateReadiness(),
+        },
+      };
+    }
+
+    if (action === 'RELOAD_MODEL') {
+      await this.loadActiveMLModel();
+      this.syncDerivedEngineState();
+      await this.persistHeartbeat();
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          exchangeId: this.exchangeId,
+          state: this.state,
+          activeModelVersion: this.activeModelVersion,
+          mlStatus: { ...this.mlStatus },
+          readiness: this.evaluateReadiness(),
+        },
+      };
+    }
+
+    if (action === 'CLOSE_POSITION') {
+      const targetSymbol = payload?.symbol?.trim();
+      if (!targetSymbol) {
+        return {
+          status: 400,
+          body: { ok: false, exchangeId: this.exchangeId, error: 'رمز العقد مطلوب لإغلاق الصفقة.' },
+        };
+      }
+      const closed = await this.orderManager.closePositionMarket(
+        targetSymbol,
+        'USER_MANUAL_CLOSE',
+        this.contractSpecs.get(targetSymbol)
+      );
+      if (!closed) {
+        return {
+          status: 404,
+          body: { ok: false, exchangeId: this.exchangeId, error: `لا يوجد مركز مفتوح على ${targetSymbol} في المحرك.` },
+        };
+      }
+      this.syncDerivedEngineState();
+      await this.persistHeartbeat();
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          exchangeId: this.exchangeId,
+          symbol: targetSymbol,
+          closed: true,
+          state: this.state,
+          readiness: this.evaluateReadiness(),
+        },
+      };
+    }
     if (action === 'RELOAD_CREDENTIALS') {
       const { credentialsChanged } = await this.loadSettingsAndCredentialsFromSupabase();
       if (credentialsChanged || (this.restClient.hasCredentials() && !this.account.connected)) {
@@ -1639,8 +1764,8 @@ export class NizarQuantEngine {
         req.on('end', async () => {
           if (tooLarge) return;
           try {
-            const parsed = JSON.parse(body || '{}') as { action?: string };
-            const result = await this.handleControlAction(parsed.action);
+            const parsed = JSON.parse(body || '{}') as { action?: string; symbol?: string };
+            const result = await this.handleControlAction(parsed.action, { symbol: parsed.symbol });
             res.statusCode = result.status;
             res.end(JSON.stringify(result.body));
           } catch (err) {

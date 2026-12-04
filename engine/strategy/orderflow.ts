@@ -25,6 +25,15 @@ export class OrderFlowTracker {
     this.tradesBySymbol.set(trade.symbol, arr);
   }
 
+  public pruneSymbols(activeSymbols: Set<string>): void {
+    for (const sym of this.tradesBySymbol.keys()) {
+      if (!activeSymbols.has(sym)) this.tradesBySymbol.delete(sym);
+    }
+    for (const sym of this.depthHistoryBySymbol.keys()) {
+      if (!activeSymbols.has(sym)) this.depthHistoryBySymbol.delete(sym);
+    }
+  }
+
   public computeMetrics(
     symbol: string,
     book: OrderBookSnapshot | null,

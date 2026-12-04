@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSupabaseServiceClient } from '@/lib/supabase/server';
 import { resolveServerExchangeClient } from '@/lib/server/exchange-resolver';
+import { notifyRailwayControl } from '@/lib/server/engine-auth';
+import { requireOperatorAuth } from '@/lib/server/operator-auth';
 import { fetchRealHistoricalKlines } from '@/engine/data/binance-public-data';
 import { runHistoricalBacktest, runPaperReplayWalkForward } from '@/engine/backtest/backtest-engine';
 import { GradientBoostedClassifier } from '@/engine/ml/gbdt';
@@ -20,6 +22,9 @@ const MLActionSchema = z.object({
 });
 
 export async function POST(req: NextRequest) {
+  const auth = await requireOperatorAuth(req);
+  if (!auth.ok) return auth.response;
+
   try {
     const body = await req.json();
     const parsed = MLActionSchema.safeParse(body);
@@ -51,7 +56,13 @@ export async function POST(req: NextRequest) {
       if (error) {
         return NextResponse.json({ ok: false, error: error.message }, { status: 500 });
       }
-      return NextResponse.json({ ok: true, exchange, activeVersion: parsed.data.targetVersion });
+      const reload = await notifyRailwayControl({ exchange, action: 'RELOAD_MODEL' });
+      return NextResponse.json({
+        ok: true,
+        exchange,
+        activeVersion: parsed.data.targetVersion,
+        engineReloaded: reload.forwarded,
+      });
     }
 
     const { client } = await resolveServerExchangeClient(exchange);
@@ -237,6 +248,12 @@ export async function POST(req: NextRequest) {
       });
     }
 
+    let engineReloaded = false;
+    if (supabase && result.promoted) {
+      const reload = await notifyRailwayControl({ exchange, action: 'RELOAD_MODEL' });
+      engineReloaded = reload.forwarded;
+    }
+
     return NextResponse.json({
       ok: true,
       exchange,
@@ -252,6 +269,7 @@ export async function POST(req: NextRequest) {
       promoted: result.promoted,
       decisionReason: result.decisionReason,
       persistedToSupabase: Boolean(supabase),
+      engineReloaded,
     });
   } catch (err) {
     return NextResponse.json(

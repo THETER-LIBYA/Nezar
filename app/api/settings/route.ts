@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getSupabaseServiceClient } from '@/lib/supabase/server';
+import { notifyRailwayControl } from '@/lib/server/engine-auth';
+import { requireOperatorAuth } from '@/lib/server/operator-auth';
 
 const SettingsPatchSchema = z.object({
   exchange: z.enum(['binance', 'mexc']).optional().default('binance'),
@@ -21,6 +23,9 @@ const SettingsPatchSchema = z.object({
 });
 
 export async function POST(req: NextRequest) {
+  const auth = await requireOperatorAuth(req);
+  if (!auth.ok) return auth.response;
+
   try {
     const body = await req.json();
     const parsed = SettingsPatchSchema.safeParse(body);
@@ -74,7 +79,8 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    return NextResponse.json({ ok: true, exchange });
+    const engineReload = await notifyRailwayControl({ exchange, action: 'RELOAD_SETTINGS' });
+    return NextResponse.json({ ok: true, exchange, engineReloaded: engineReload.forwarded });
   } catch (err) {
     return NextResponse.json(
       { ok: false, error: err instanceof Error ? err.message : 'خطأ في حفظ الإعدادات' },

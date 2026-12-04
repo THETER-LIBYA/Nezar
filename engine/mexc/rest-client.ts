@@ -200,7 +200,7 @@ export class MexcFuturesRestClient implements ExchangeRestClient {
   public async requestSigned<T>(
     method: 'GET' | 'POST' | 'DELETE',
     path: string,
-    params: Record<string, string | number | boolean | undefined> = {},
+    params: Record<string, unknown> | Array<Record<string, unknown>> = {},
     retryOnTimestampDrift = true
   ): Promise<T> {
     if (!this.hasCredentials()) {
@@ -210,17 +210,22 @@ export class MexcFuturesRestClient implements ExchangeRestClient {
     await this.ensureTimeSynced();
 
     const reqTime = String(Date.now() + this.timeOffsetMs);
-    const cleanParams: Record<string, string | number | boolean> = {};
-    for (const [k, v] of Object.entries(params)) {
-      if (v !== undefined && v !== null) cleanParams[k] = v;
-    }
-
     const isPost = method === 'POST';
-    const paramString = isPost
-      ? Object.keys(cleanParams).length > 0
-        ? JSON.stringify(cleanParams)
-        : ''
-      : this.buildSortedQueryString(cleanParams);
+    let paramString = '';
+
+    if (Array.isArray(params)) {
+      paramString = isPost ? JSON.stringify(params) : '';
+    } else {
+      const cleanParams: Record<string, string | number | boolean | unknown> = {};
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== null) cleanParams[k] = v;
+      }
+      paramString = isPost
+        ? Object.keys(cleanParams).length > 0
+          ? JSON.stringify(cleanParams)
+          : ''
+        : this.buildSortedQueryString(cleanParams as Record<string, string | number | boolean | undefined>);
+    }
 
     const signature = this.signFuturesRequest(reqTime, paramString);
     const url = !isPost && paramString ? `${this.baseUrl}${path}?${paramString}` : `${this.baseUrl}${path}`;
@@ -896,18 +901,27 @@ export class MexcFuturesRestClient implements ExchangeRestClient {
 
   public async setLeverage(
     symbol: string,
-    leverage: number
+    leverage: number,
+    _symbolSpec?: ContractSpec,
+    direction?: 'LONG' | 'SHORT',
+    marginType: 'ISOLATED' | 'CROSSED' = 'ISOLATED'
   ): Promise<{ leverage: number; maxNotionalValue: string }> {
     const mexcSym = normalizeMexcSymbol(symbol);
-    try {
-      await this.requestSigned('POST', '/api/v1/private/position/change_leverage', {
-        symbol: mexcSym,
-        leverage,
-        openType: 1,
-        positionType: 1,
-      });
-    } catch {
-      // Ignore if single-mode / already set; leverage is also sent on order creation
+    const openType = marginType === 'CROSSED' ? 2 : 1;
+    const positionTypes: Array<1 | 2> =
+      direction === 'LONG' ? [1] : direction === 'SHORT' ? [2] : [1, 2];
+
+    for (const positionType of positionTypes) {
+      try {
+        await this.requestSigned('POST', '/api/v1/private/position/change_leverage', {
+          symbol: mexcSym,
+          leverage,
+          openType,
+          positionType,
+        });
+      } catch {
+        // Ignore if single-mode / already set; leverage is also sent on order creation
+      }
     }
     return { leverage, maxNotionalValue: '500000' };
   }
@@ -925,7 +939,8 @@ export class MexcFuturesRestClient implements ExchangeRestClient {
     const mexcSym = normalizeMexcSymbol(params.symbol);
     const sideCode = this.resolveMexcSideCode(params);
     const openType = params.marginType === 'CROSSED' ? 2 : 1;
-    const vol = Math.max(1, Math.round(Number(params.quantity || 1)));
+    const parsedQty = Number(params.quantity);
+    const vol = Number.isFinite(parsedQty) && parsedQty > 0 ? parsedQty : 1;
 
     if (params.type === 'STOP_MARKET' || params.type === 'TAKE_PROFIT_MARKET') {
       const triggerPrice = Number(params.stopPrice || 0);
@@ -1035,36 +1050,66 @@ export class MexcFuturesRestClient implements ExchangeRestClient {
 
   public async queryOrderByClientId(symbol: string, origClientOrderId: string): Promise<ExchangePlacedOrderResult> {
     const mexcSym = normalizeMexcSymbol(symbol);
-    const raw = await this.requestSigned<{
-      orderId: number | string;
-      externalOid?: string;
-      symbol: string;
-      vol: number;
-      dealVol: number;
-      dealAvgPrice: number;
-      state: number;
-    }>('GET', `/api/v1/private/order/external/${encodeURIComponent(mexcSym)}/${encodeURIComponent(origClientOrderId)}`);
+    try {
+      const raw = await this.requestSigned<{
+        orderId: number | string;
+        externalOid?: string;
+        symbol: string;
+        vol: number;
+        dealVol: number;
+        dealAvgPrice: number;
+        state: number;
+      }>('GET', `/api/v1/private/order/external/${encodeURIComponent(mexcSym)}/${encodeURIComponent(origClientOrderId)}`);
 
-    const status =
-      raw.state === 3
-        ? 'FILLED'
-        : raw.state === 2
-          ? Number(raw.dealVol) > 0
-            ? 'PARTIALLY_FILLED'
-            : 'NEW'
-          : raw.state === 4
-            ? 'CANCELED'
-            : 'NEW';
+      const status =
+        raw.state === 3
+          ? 'FILLED'
+          : raw.state === 2
+            ? Number(raw.dealVol) > 0
+              ? 'PARTIALLY_FILLED'
+              : 'NEW'
+            : raw.state === 4
+              ? 'CANCELED'
+              : 'NEW';
 
-    return {
-      orderId: Number(raw.orderId),
-      clientOrderId: raw.externalOid ?? origClientOrderId,
-      symbol: raw.symbol || mexcSym,
-      status,
-      origQty: String(raw.vol ?? 0),
-      executedQty: String(raw.dealVol ?? 0),
-      avgPrice: String(raw.dealAvgPrice ?? 0),
-    };
+      return {
+        orderId: Number(raw.orderId),
+        clientOrderId: raw.externalOid ?? origClientOrderId,
+        symbol: raw.symbol || mexcSym,
+        status,
+        origQty: String(raw.vol ?? 0),
+        executedQty: String(raw.dealVol ?? 0),
+        avgPrice: String(raw.dealAvgPrice ?? 0),
+      };
+    } catch (err) {
+      // Fallback: check open plan/stop orders if querying a conditional SL/TP clientOrderId
+      const stops = await this.requestSigned<
+        Array<{
+          id: number | string;
+          externalOid?: string;
+          symbol: string;
+          vol: number;
+          state: number;
+        }>
+      >('GET', '/api/v1/private/stoporder/list/orders', { symbol: mexcSym, page_num: 1, page_size: 20 }).catch(
+        () => []
+      );
+      const match = Array.isArray(stops)
+        ? stops.find((s) => s.externalOid === origClientOrderId || String(s.id) === origClientOrderId)
+        : undefined;
+      if (match) {
+        return {
+          orderId: Number(match.id),
+          clientOrderId: match.externalOid ?? origClientOrderId,
+          symbol: match.symbol || mexcSym,
+          status: match.state === 3 ? 'FILLED' : match.state === 4 ? 'CANCELED' : 'NEW',
+          origQty: String(match.vol ?? 0),
+          executedQty: '0',
+          avgPrice: '0',
+        };
+      }
+      throw err;
+    }
   }
 
   public async cancelOrder(symbol: string, origClientOrderId: string): Promise<void> {
@@ -1076,11 +1121,11 @@ export class MexcFuturesRestClient implements ExchangeRestClient {
     if (target.type.includes('STOP') || target.type.includes('TAKE_PROFIT')) {
       await this.requestSigned('POST', '/api/v1/private/planorder/cancel', [
         { symbol: mexcSym, orderId: String(target.orderId) },
-      ] as unknown as Record<string, string | number | boolean>);
+      ]);
     } else {
       await this.requestSigned('POST', '/api/v1/private/order/cancel', {
         orderIds: [target.orderId],
-      } as unknown as Record<string, string | number | boolean>);
+      });
     }
   }
 

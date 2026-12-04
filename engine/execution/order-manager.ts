@@ -308,7 +308,7 @@ export class OrderExecutionManager {
           const slClientId = `NQS_${crypto.randomBytes(5).toString('hex')}_SLR`;
 
           try {
-            const slResp = await this.restClient.placeOrder({
+                const slResp = await this.restClient.placeOrder({
               symbol: bp.symbol,
               side: exitSide,
               type: 'STOP_MARKET',
@@ -318,6 +318,7 @@ export class OrderExecutionManager {
               workingType: 'MARK_PRICE',
               newClientOrderId: slClientId,
               direction: bp.direction,
+              positionSide: bp.positionSide,
               marginType: bp.marginType,
               leverage: bp.leverage,
               contractSize: mergedPos.contractSize,
@@ -350,7 +351,10 @@ export class OrderExecutionManager {
               exitSide,
               formatByStep(floorToStep(bp.quantity, stepStr), stepStr),
               spec,
-              bp.direction
+              bp.direction,
+              bp.positionSide,
+              bp.marginType,
+              bp.leverage
             );
             if (closedEmergency) {
               this.closedTradeSnapshots.set(bp.symbol, mergedPos);
@@ -367,6 +371,10 @@ export class OrderExecutionManager {
         if (!nextMap.has(sym)) {
           this.closedTradeSnapshots.set(sym, oldPos);
         }
+      }
+      if (this.closedTradeSnapshots.size > 50) {
+        const oldestKey = this.closedTradeSnapshots.keys().next().value;
+        if (oldestKey) this.closedTradeSnapshots.delete(oldestKey);
       }
 
       this.openPositions = nextMap;
@@ -425,12 +433,14 @@ export class OrderExecutionManager {
     const exitSide = signal.direction === 'LONG' ? 'SELL' : 'BUY';
     const qtyStr = formatByStep(risk.quantity, spec.stepSizeStr);
     const contractMult = getContractMultiplier(spec);
+    const posSide: 'LONG' | 'SHORT' | 'BOTH' =
+      this.restClient.getCapabilities?.()?.positionMode === 'HEDGE' ? signal.direction : 'BOTH';
 
     const supabase = getSupabaseServiceClient();
 
     try {
       await this.restClient.setMarginType(signal.symbol, risk.marginType);
-      await this.restClient.setLeverage(signal.symbol, risk.leverage, spec);
+      await this.restClient.setLeverage(signal.symbol, risk.leverage, spec, signal.direction, risk.marginType);
 
       if (supabase) {
         await supabase.from('orders').insert({
@@ -469,6 +479,7 @@ export class OrderExecutionManager {
           quantity: qtyStr,
           newClientOrderId: entryClientId,
           direction: signal.direction,
+          positionSide: posSide,
           marginType: risk.marginType,
           leverage: risk.leverage,
           contractSize: contractMult,
@@ -538,6 +549,7 @@ export class OrderExecutionManager {
           workingType: 'MARK_PRICE',
           newClientOrderId: slClientId,
           direction: signal.direction,
+          positionSide: posSide,
           marginType: risk.marginType,
           leverage: risk.leverage,
           contractSize: contractMult,
@@ -569,7 +581,10 @@ export class OrderExecutionManager {
           exitSide,
           formatByStep(floorToStep(executedQty, spec.stepSizeStr), spec.stepSizeStr),
           spec,
-          signal.direction
+          signal.direction,
+          posSide,
+          risk.marginType,
+          risk.leverage
         );
         return { success: false, reason: 'Protective Stop Loss failed; position closed for safety.' };
       }
@@ -589,6 +604,7 @@ export class OrderExecutionManager {
             workingType: 'MARK_PRICE',
             newClientOrderId: tp1ClientId,
             direction: signal.direction,
+            positionSide: posSide,
             marginType: risk.marginType,
             leverage: risk.leverage,
             contractSize: contractMult,
@@ -633,6 +649,7 @@ export class OrderExecutionManager {
             workingType: 'MARK_PRICE',
             newClientOrderId: tp2ClientId,
             direction: signal.direction,
+            positionSide: posSide,
             marginType: risk.marginType,
             leverage: risk.leverage,
             contractSize: contractMult,
@@ -670,7 +687,7 @@ export class OrderExecutionManager {
         exchangeId: this.exchangeId,
         symbol: signal.symbol,
         direction: signal.direction,
-        positionSide: 'BOTH',
+        positionSide: posSide,
         contractSize: contractMult,
         quantity: executedQty,
         initialQuantity: executedQty,
@@ -713,7 +730,7 @@ export class OrderExecutionManager {
         await supabase.from('positions').insert({
           exchange_id: this.exchangeId,
           symbol: signal.symbol,
-          position_side: 'BOTH',
+          position_side: posSide,
           direction: signal.direction,
           signal_id: signal.id,
           contract_size: contractMult,
@@ -745,6 +762,7 @@ export class OrderExecutionManager {
       }
 
       await dispatchNotification({
+        exchangeId: this.exchangeId,
         eventType: 'TRADE_ENTRY',
         severity: 'INFO',
         title: `[${this.exchangeId.toUpperCase()}] دخول صفقة ${signal.direction} — ${signal.symbol}`,
@@ -761,10 +779,12 @@ export class OrderExecutionManager {
       const msg = err instanceof Error ? err.message : String(err);
       logEvent('ERROR', 'order_manager', 'Order entry failed', { exchangeId: this.exchangeId, symbol: signal.symbol, error: msg });
       await dispatchNotification({
+        exchangeId: this.exchangeId,
         eventType: 'BINANCE_ERROR',
         severity: 'ERROR',
         title: `[${this.exchangeId.toUpperCase()}] فشل تنفيذ أمر ${signal.symbol}`,
         body: msg,
+        metadata: { exchangeId: this.exchangeId, symbol: signal.symbol },
       });
       return { success: false, reason: msg };
     } finally {
@@ -814,6 +834,7 @@ export class OrderExecutionManager {
           workingType: 'MARK_PRICE',
           newClientOrderId: newSlClientId,
           direction: pos.direction,
+          positionSide: pos.positionSide,
           marginType: pos.marginType,
           leverage: pos.leverage,
           contractSize: pos.contractSize,
@@ -870,6 +891,7 @@ export class OrderExecutionManager {
             workingType: 'MARK_PRICE',
             newClientOrderId: retryId,
             direction: pos.direction,
+            positionSide: pos.positionSide,
             marginType: pos.marginType,
             leverage: pos.leverage,
             contractSize: pos.contractSize,
@@ -910,7 +932,10 @@ export class OrderExecutionManager {
             exitSide,
             formatByStep(floorToStep(pos.quantity, stepStr), stepStr),
             spec,
-            pos.direction
+            pos.direction,
+            pos.positionSide,
+            pos.marginType,
+            pos.leverage
           );
           return false;
         }
@@ -973,6 +998,7 @@ export class OrderExecutionManager {
           reduceOnly: true,
           newClientOrderId: closeId,
           direction: pos.direction,
+          positionSide: pos.positionSide,
           marginType: pos.marginType,
           leverage: pos.leverage,
           contractSize: contractMult,
@@ -1083,6 +1109,7 @@ export class OrderExecutionManager {
           reduceOnly: true,
           newClientOrderId: closeId,
           direction: pos.direction,
+          positionSide: pos.positionSide,
           marginType: pos.marginType,
           leverage: pos.leverage,
           contractSize: pos.contractSize ?? getContractMultiplier(spec),
@@ -1140,7 +1167,10 @@ export class OrderExecutionManager {
     side: 'BUY' | 'SELL',
     qtyStr: string,
     spec?: ContractSpec,
-    direction?: 'LONG' | 'SHORT'
+    direction?: 'LONG' | 'SHORT',
+    positionSide?: 'BOTH' | 'LONG' | 'SHORT',
+    marginType?: 'ISOLATED' | 'CROSSED',
+    leverage?: number
   ): Promise<boolean> {
     const emgId = `NQS_${crypto.randomBytes(6).toString('hex')}_EMG`;
     const resolvedDir = direction ?? (side === 'SELL' ? 'LONG' : 'SHORT');
@@ -1155,6 +1185,9 @@ export class OrderExecutionManager {
           reduceOnly: true,
           newClientOrderId: emgId,
           direction: resolvedDir,
+          positionSide,
+          marginType,
+          leverage,
           contractSize: getContractMultiplier(spec),
         });
       } catch (err) {
@@ -1198,6 +1231,9 @@ export class OrderExecutionManager {
             workingType: 'MARK_PRICE',
             newClientOrderId: `NQS_${crypto.randomBytes(5).toString('hex')}_FSL`,
             direction: pos.direction,
+            positionSide: pos.positionSide,
+            marginType: pos.marginType,
+            leverage: pos.leverage,
             contractSize: pos.contractSize ?? getContractMultiplier(spec),
           });
         }
@@ -1289,6 +1325,7 @@ export class OrderExecutionManager {
             workingType: 'MARK_PRICE',
             newClientOrderId: beClientId,
             direction: pos.direction,
+            positionSide: pos.positionSide,
             marginType: pos.marginType,
             leverage: pos.leverage,
             contractSize: pos.contractSize ?? getContractMultiplier(spec),
@@ -1322,6 +1359,7 @@ export class OrderExecutionManager {
               workingType: 'MARK_PRICE',
               newClientOrderId: retryClientId,
               direction: pos.direction,
+              positionSide: pos.positionSide,
               marginType: pos.marginType,
               leverage: pos.leverage,
               contractSize: pos.contractSize ?? getContractMultiplier(spec),
@@ -1346,7 +1384,10 @@ export class OrderExecutionManager {
                   exitSide,
                   formatByStep(floorToStep(pos.quantity, stepStr), stepStr),
                   spec,
-                  pos.direction
+                  pos.direction,
+                  pos.positionSide,
+                  pos.marginType,
+                  pos.leverage
                 );
                 await this.reconcileWithBinance(specMap);
               } finally {
@@ -1411,6 +1452,7 @@ export class OrderExecutionManager {
                     workingType: 'MARK_PRICE',
                     newClientOrderId: tp2ClientId,
                     direction: pos.direction,
+                    positionSide: pos.positionSide,
                     marginType: pos.marginType,
                     leverage: pos.leverage,
                     contractSize: pos.contractSize ?? getContractMultiplier(spec),
@@ -1443,10 +1485,12 @@ export class OrderExecutionManager {
           }
 
           await dispatchNotification({
+            exchangeId: this.exchangeId,
             eventType: 'TP_HIT',
             severity: 'SUCCESS',
             title: `[${this.exchangeId.toUpperCase()}] تحقق الهدف الأول — ${ev.symbol}`,
             body: `تم تأمين الجزء المتبقي عند نقطة التعادل (${beStop}).`,
+            metadata: { exchangeId: this.exchangeId, symbol: ev.symbol },
           });
         }
       }
@@ -1665,10 +1709,12 @@ export class OrderExecutionManager {
         }
 
         await dispatchNotification({
+          exchangeId: this.exchangeId,
           eventType: netPnl >= 0 ? 'TRADE_EXIT' : 'SL_HIT',
           severity: netPnl >= 0 ? 'SUCCESS' : 'WARNING',
           title: `[${this.exchangeId.toUpperCase()}] إغلاق صفقة ${ev.symbol}`,
           body: `صافي النتيجة: ${netPnl >= 0 ? '+' : ''}${netPnl.toFixed(4)} USDT`,
+          metadata: { exchangeId: this.exchangeId, symbol: ev.symbol, netPnl },
         });
       }
     }
